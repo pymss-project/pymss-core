@@ -10,6 +10,11 @@ from .transformer import Attention, FeedForward, RMSNorm, Transformer
 ROFORMER_BLOCKS = (0, 3, 6, 9)
 TIME_KERNEL = 16            # encoder conv kernel; conv_transpose uses the matching kernel
 TIME_CROP = TIME_KERNEL // 2  # conv_transpose crop that re-aligns frames with the encoder
+#: the time U-Net downsamples with floor division while its decoder upsamples
+#: by exact multiples, so arbitrary input lengths lose the rounding residue
+#: and the skip concatenation mismatches.  forward() pads the input up to the
+#: stride product and crops the outputs back.
+DEFAULT_TIME_LENGTH_MULTIPLE = 8 * 8 * 16
 
 
 class DConvBlock(nn.Module):
@@ -96,7 +101,10 @@ class CrossAttention(nn.Module):
     def forward(self, x, ctx):
         shape = x.shape[:-1]
         q = self.q(self.norm(x)).reshape(*shape, self.heads, self.dim_head).transpose(-3, -2)
-        kv = self.kv(self.norm_ctx(ctx)).reshape(*shape, 2, self.heads, self.dim_head)
+        # kv is reshaped by the CONTEXT length, not the query length: the two
+        # differ whenever the time branch stride product changes (and would
+        # silently mis-split the heads if x happened to be reshape-compatible).
+        kv = self.kv(self.norm_ctx(ctx)).reshape(*ctx.shape[:-1], 2, self.heads, self.dim_head)
         k, v = kv.unbind(dim=-3)
         k, v = k.transpose(-3, -2), v.transpose(-3, -2)
         out = F.scaled_dot_product_attention(q, k, v)                 # scale = dim_head ** -0.5
@@ -152,6 +160,10 @@ class HTRoFormer(nn.Module):
         self.output_mode = output_mode
         self.standardize_eps = standardize_eps
         self.time_channels, self.time_strides = tuple(time_channels), tuple(time_strides)
+        stride_product = 1
+        for stride in self.time_strides:
+            stride_product *= int(stride)
+        self.time_length_multiple = stride_product
         if int(time_kernel) != TIME_KERNEL:
             raise ValueError(f"time_kernel must be {TIME_KERNEL}")
         self.stft_kwargs = {"n_fft": stft_n_fft, "hop_length": stft_hop_length,
@@ -266,10 +278,24 @@ class HTRoFormer(nn.Module):
         batch, channels, length = raw_audio.shape
         if channels != self.audio_channels:
             raise ValueError(f"expected {self.audio_channels} channels, got {channels}")
-        # global standardisation of the mixture, as in the traced graph
+        # global standardisation of the mixture, as in the traced graph.  The
+        # statistics come from the UNPADDED audio: padding is an implementation
+        # detail of the time U-Net and must not dilute the mixture statistics.
         mean = raw_audio.mean(dim=(1, 2), keepdim=True)
         scale = raw_audio.var(dim=(1, 2), unbiased=False, keepdim=True).sqrt()
         normalized = (raw_audio - mean) / (scale + self.standardize_eps)
+
+        # The time U-Net floors its way down (stride 8*8*16) but upsamples in
+        # exact multiples, so lengths that are not a multiple of 1024 desync the
+        # skip connections.  Zero-pad the tail and crop the outputs back; the
+        # padded tail never reaches the caller.
+        input_length = length
+        remainder = length % self.time_length_multiple
+        if remainder:
+            pad = self.time_length_multiple - remainder
+            raw_audio = F.pad(raw_audio, (0, pad))
+            normalized = F.pad(normalized, (0, pad))
+            length = raw_audio.shape[-1]
 
         spec, feats = self.stft(raw_audio)
 
@@ -293,6 +319,8 @@ class HTRoFormer(nn.Module):
             hidden = stage(hidden, skip)
         residual = self.time_output_conv(hidden).reshape(b, stems, self.audio_channels, length)
         residual = residual * scale.reshape(b, 1, 1, 1) + mean.reshape(b, 1, 1, 1)
+        if input_length != length:
+            residual = residual[..., :input_length]
 
         freq_bins, frames = masked.shape[-2] // self.audio_channels, masked.shape[-1]
         # (b, s, f*ch, t) -> (b, s, ch, f, t) -> (b, s*ch, f, t); the flat index is f*ch + channel
@@ -307,6 +335,8 @@ class HTRoFormer(nn.Module):
         spectral = torch.istft(spectral.reshape(b * stems * self.audio_channels, freq_bins, frames),
                                window=self.stft_window(raw_audio.device), length=length, **self.stft_kwargs)
         spectral = spectral.reshape(b, stems, self.audio_channels, length)
+        if input_length != length:
+            spectral = spectral[..., :input_length]
         if self.output_mode == "spectral":
             return spectral
         if self.output_mode == "time":
