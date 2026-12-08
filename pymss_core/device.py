@@ -34,6 +34,7 @@ the native path and can be switched to the fallback path per-run.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, replace
 
 import torch
@@ -352,7 +353,9 @@ _PROFILES: dict[str, DeviceProfile] = {
     CPU: DeviceProfile(CPU, "cpu", amp=False, channels_last=False, multi_device=False),
 }
 
-#: Substrings looked for in ``torch.cuda.get_device_name()`` (lowercased).
+#: Substrings looked for in ``torch.cuda.get_device_name()`` (lowercased).  A
+#: keyword ending in a digit is a model number and must not run on into a longer
+#: one: Enflame's ``t20`` is not NVIDIA's Quadro T2000.
 _VENDOR_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     (HYGON, ("hygon", "dtk", "dcu", "k100", "z100", "bw1000", "shuxian")),
     (ILUVATAR, ("iluvatar", "corex", "bi-v", "mr-v", "bi150", "bi-v150")),
@@ -416,6 +419,12 @@ def _cuda_device_name() -> str:
     return ""
 
 
+def _matches_keyword(name: str, keyword: str) -> bool:
+    if keyword[-1].isdigit():
+        return re.search(re.escape(keyword) + r"(?!\d)", name) is not None
+    return keyword in name
+
+
 def detect_vendor(device_type: str) -> str:
     """Best-effort vendor detection for a torch device type.
 
@@ -442,7 +451,7 @@ def detect_vendor(device_type: str) -> str:
 
     name = _cuda_device_name()
     for vendor, keywords in _VENDOR_KEYWORDS:
-        if any(keyword in name for keyword in keywords):
+        if any(_matches_keyword(name, keyword) for keyword in keywords):
             return vendor
     if getattr(torch.version, "hip", None):
         return ROCM

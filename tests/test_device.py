@@ -69,6 +69,22 @@ def test_detect_vendor_from_cuda_device_name(monkeypatch, device_name, vendor):
     assert detect_vendor("cuda") == vendor
 
 
+@pytest.mark.parametrize("device_name,vendor", [
+    ("T20", ENFLAME), ("S60", ENFLAME), ("K100_AI", HYGON), ("Z100L", HYGON),
+    ("C500", METAX), ("BR104", BIREN), ("BI150", ILUVATAR),
+])
+def test_vendor_model_numbers_are_recognised_on_their_own(monkeypatch, device_name, vendor):
+    _fake_cuda(monkeypatch, device_name)
+    assert detect_vendor("cuda") == vendor
+
+
+@pytest.mark.parametrize("device_name", ["Quadro T2000", "Quadro T2000 with Max-Q Design", "Quadro K1000M"])
+def test_a_longer_model_number_is_not_a_vendor_model_number(monkeypatch, device_name):
+    _fake_cuda(monkeypatch, device_name)
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert detect_vendor("cuda") == NVIDIA
+
+
 def test_detect_vendor_uses_private_device_types():
     assert detect_vendor("npu") == ASCEND
     assert detect_vendor("gcu") == ENFLAME
