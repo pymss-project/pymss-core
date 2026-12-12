@@ -9,6 +9,7 @@ import pymss_core
 from pymss_core import AttrDict, load_config, unwrap_state_dict
 from pymss_core.modules._dsp import mel_filterbank
 from pymss_core.modules.bs_roformer.common import SpectralContext, forward_roformer_mask_core, istft_roformer
+from pymss_core.modules.spectrogram import SubbandSTFT
 
 
 def test_public_api_exports_core_functions():
@@ -351,3 +352,16 @@ def test_vr_51_low_band_networks_keep_full_lstm_capacity():
         assert tuple(high_band.lstm.weight_ih_l0.shape) == (128, 168)
         assert tuple(high_band.lstm.weight_hh_l0.shape) == (128, 32)
         assert tuple(high_band.dense[0].weight.shape) == (168, 64)
+
+
+def test_inverse_keeps_loud_half_precision_spectra_finite():
+    stft = SubbandSTFT(AttrDict(n_fft=8192, hop_length=1024, dim_f=4097))
+    torch.manual_seed(0)
+    audio = (torch.rand(1, 2, 32768) * 2 - 1) * 10
+
+    spectrum = stft(audio).half()
+    assert torch.isfinite(spectrum).all()
+    restored = stft.inverse(spectrum)
+
+    assert restored.dtype == torch.float32
+    torch.testing.assert_close(restored, audio, rtol=0, atol=2e-2)

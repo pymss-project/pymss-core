@@ -20,7 +20,8 @@ class SubbandSTFT:
         b = x.shape[:-3]; c, f, t = x.shape[-3:]
         full = self.n_fft // 2 + 1
         if full > f: x = torch.nn.functional.pad(x, (0, 0, 0, full - f))
-        x = torch.view_as_complex(x.reshape(-1, 2, full, t).permute(0, 2, 3, 1).contiguous())
+        # fp16 inverse FFTs overflow on loud input, and cuFFT rejects them unless n_fft is a power of two.
+        x = torch.view_as_complex(x.reshape(-1, 2, full, t).permute(0, 2, 3, 1).contiguous().float())
         istft_fn = istft_npu if torch_stft_blocked(x.device) else torch.istft
         return istft_fn(x, n_fft=self.n_fft, hop_length=self.hop_length, window=self.window.to(x.device), center=True).reshape([*b, 2, -1])
 def get_activation(act_type):
