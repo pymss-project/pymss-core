@@ -278,7 +278,6 @@ def _grid_layer(layer, x, dtype):
 
 
 def _forward_mask_core(module, stft_repr, dtype):
-    import mlx.core as mx
     b, fs, model_t, complex_dim = stft_repr.shape
     x = _band_split(module, stft_repr.transpose(0, 2, 1, 3).reshape(b, model_t, fs * complex_dim), dtype)
     residual_store = [] if getattr(module, "skip_connection", False) else None
@@ -294,6 +293,8 @@ def _forward_mask_core(module, stft_repr, dtype):
         if residual_store is not None:
             for residual in residual_store: x = x + residual
         if isinstance(pair, PooledTransformer):
+            import mlx.core as mx
+
             def weight(name, i=index):
                 key = f"{name}{i}"
                 return param(module.detail_paths, key, module.detail_paths[key], dtype)
@@ -305,6 +306,8 @@ def _forward_mask_core(module, stft_repr, dtype):
     x_norm = _final_norm(module, x, dtype)
     del x
     if isinstance(module, MelBandRoformer) and (module.split_estimator is not None or module.mask_pool != 1):
+        import mlx.core as mx
+
         masks = module._band_masks(
             x_norm, lambda z: _estimate_masks(module, z, dtype), mx,
             run=lambda layer, z: generic_module_forward(layer, z, dtype, norm_fn=None),
