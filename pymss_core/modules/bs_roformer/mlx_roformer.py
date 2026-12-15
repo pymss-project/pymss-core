@@ -4,7 +4,11 @@ from . import hyperace_segm
 from .bands import contiguous_dim_groups
 from .bs_roformer_hyperace import BSRoformerHyperACE
 from .conformer import Conformer
+from ..mlx_backend import generic_module_forward, linear_layer
+from .common import axial_pair, mask_to_complex_shape
+from .lead_backing_roformer import LeadBackingRoformer, _BandMap
 from .mel_band_roformer import MelBandRoformer
+from .transformer import Transformer
 from .mlx_attention import _COMPUTE_DTYPE, _mlx_attention, _mlx_feed_forward, _mlx_output_norm, _rms_norm
 torch_to_mlx_input = to_mx
 def _cache_key(params, dtype): return tuple(None if p is None else (p.data_ptr(), p._version, tuple(p.shape), dtype) for p in params)
@@ -265,10 +269,27 @@ def _estimate_masks(module, x, dtype):
         maybe_eval(out)
         outs.append(out)
     return mx.stack(outs, axis=1)
-def _mask_to_complex_shape(mask): return mask.reshape(*mask.shape[:3], mask.shape[3] // 2, 2).transpose(0, 1, 3, 2, 4)
+def _lead_backing_masks(module, x, dtype):
+    import mlx.core as mx
+
+    def run(layer, z):
+        if isinstance(layer, Transformer):
+            return _transformer(layer, z, dtype)
+        if isinstance(layer, _BandMap):
+            return z + linear_layer(layer.linear, z, dtype)
+        return generic_module_forward(layer, z, dtype, norm_fn=None)
+
+    def weight(key):
+        return param(module.detail_paths, key, module.detail_paths[key], dtype)
+
+    return module._pooled_masks(x, mx, run, weight)
+
+
 def _forward_mask_core(module, stft_repr, dtype):
     b, fs, model_t, complex_dim = stft_repr.shape
     x = _band_split(module, stft_repr.transpose(0, 2, 1, 3).reshape(b, model_t, fs * complex_dim), dtype)
+    if isinstance(module, LeadBackingRoformer):
+        return _lead_backing_masks(module, x, dtype)
     residual_store = [] if getattr(module, "skip_connection", False) else None
     if residual_store is not None and x.dtype != stft_repr.dtype:
         # Dense cross-layer skips can exceed FP16 range. Keep residuals at FFT
@@ -278,15 +299,15 @@ def _forward_mask_core(module, stft_repr, dtype):
     for time_transformer, freq_transformer in module.layers:
         if residual_store is not None:
             for residual in residual_store: x = x + residual
-        b, t, f, d = x.shape
-        x = _sequence_model(time_transformer, x.transpose(0, 2, 1, 3).reshape(b * f, t, d), dtype)
-        x = x.reshape(b, f, t, d).transpose(0, 2, 1, 3)
-        x = _sequence_model(freq_transformer, x.reshape(b * t, f, d), dtype).reshape(b, t, f, d)
+        x = axial_pair(
+            x, lambda z: _sequence_model(time_transformer, z, dtype),
+            lambda z: _sequence_model(freq_transformer, z, dtype),
+        )
         maybe_eval(x)
         if residual_store is not None: residual_store.append(x)
     x_norm = _final_norm(module, x, dtype)
     del x
-    return _mask_to_complex_shape(_estimate_masks(module, x_norm, dtype))
+    return mask_to_complex_shape(_estimate_masks(module, x_norm, dtype))
 def _complex_from_ri(x): return x[..., 0] + (1j * x[..., 1])
 def _ri_from_complex(x): import mlx.core as mx; return mx.stack((x.real, x.imag), axis=-1)
 def _mask_stft_repr_bsr(module, stft_repr, dtype): mask = _forward_mask_core(module, stft_repr, dtype); return _complex_from_ri(stft_repr[:, None]) * _complex_from_ri(mask)
@@ -307,8 +328,11 @@ def _mask_stft_repr_mbr(module, stft_repr, context, dtype):
     if masks.dtype != stft_repr.dtype:
         masks = masks.astype(stft_repr.dtype)
         mx.eval(masks)  # Drop the low-precision mask graph before DSP accumulation.
-    masks_summed = mx.zeros((context["batch"], len(module.mask_estimators), stft_repr.shape[1], stft_repr.shape[-2], 2), dtype=masks.dtype).at[:, :, freq_indices, :, :].add(masks)
-    return _complex_from_ri(stft_repr[:, None]) * _complex_from_ri(masks_summed / mx.maximum(denom, 1e-8))
+    shape = (context["batch"], masks.shape[1], stft_repr.shape[1], stft_repr.shape[-2], 2)
+    summed = mx.zeros(shape, dtype=masks.dtype).at[:, :, freq_indices, :, :].add(masks)
+    mix = _complex_from_ri(stft_repr[:, None])
+    averaged = _complex_from_ri(summed / mx.maximum(denom, 1e-8))
+    return module._apply_masks(mix, averaged, mx)
 def mlx_forward_roformer_mx(module, raw_audio, dtype=_COMPUTE_DTYPE):
     """Run MLX inference at the requested neural precision, with wider DSP/skips.
 
@@ -332,5 +356,8 @@ def mlx_forward_roformer_mx(module, raw_audio, dtype=_COMPUTE_DTYPE):
     masked = _ri_from_complex(masked)
     mx.eval(masked)
     del stft_repr
-    return _istft_roformer(module, masked, context, length)
+    waves = _istft_roformer(module, masked, context, length)
+    if isinstance(module, LeadBackingRoformer):
+        return module.output_stems(raw_audio, waves, mx)
+    return waves
 def mlx_forward_roformer(module, raw_audio, dtype=_COMPUTE_DTYPE): return to_torch(mlx_forward_roformer_mx(module, to_mx(raw_audio, dtype=dtype), dtype), raw_audio)

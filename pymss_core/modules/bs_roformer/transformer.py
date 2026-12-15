@@ -105,6 +105,7 @@ class FeedForward(Module):
     def __init__(self, dim, mult=4, dropout=0.0): super().__init__(); self.net = nn.Sequential(RMSNorm(dim), nn.Linear(dim, int(dim * mult)), nn.GELU(), nn.Dropout(dropout), nn.Linear(int(dim * mult), dim), nn.Dropout(dropout))
     def forward(self, x): return self.net(x)
 class Attention(Module):
+    window = None
     def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, shared_qkv_bias=None, shared_out_bias=None, rotary_embed=None, flash=True, pope_embed=None):
         super().__init__()
         if rotary_embed is not None and pope_embed is not None: raise ValueError("Rotary and PoPE embeddings are mutually exclusive")
@@ -123,6 +124,10 @@ class Attention(Module):
     def _use_mlx_attention_layer(self, x): return (self.flash and not self.training and self.mps_attention_backend == "mlx_attention" and x.device.type == "mps" and (x.dtype == torch.float16 or torch.is_autocast_enabled("mps")) and x.shape[-2] >= self.mps_mlx_min_tokens)
     def _use_mlx_sdpa(self, q): return (self.flash and not self.training and self.mps_attention_backend == "mlx" and q.device.type == "mps" and q.dtype == torch.float16 and q.shape[-2] >= self.mps_mlx_min_tokens)
     def _attention(self, q, k, v):
+        if self.window is not None:
+            pos = torch.arange(q.shape[-2], device=q.device)
+            mask = (pos[:, None] - pos[None, :]).abs() <= self.window
+            return torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         if self._use_mlx_sdpa(q):
             try:
                 from .mlx_attention import mlx_bridge_sdpa

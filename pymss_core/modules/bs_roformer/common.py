@@ -47,7 +47,9 @@ class RotaryEmbedding(nn.Module):
         if cache_key is not None: self.cache[cache_key] = freqs
         return freqs
 def default(v, d): return v if v is not None else d
-def mask_to_complex_shape(mask, complex_dim=2): b, n, t, fc = mask.shape; return mask.reshape(b, n, t, fc // complex_dim, complex_dim).permute(0, 1, 3, 2, 4)
+def mask_to_complex_shape(mask, complex_dim=2):
+    b, n, t, fc = mask.shape
+    return mask.reshape(b, n, t, fc // complex_dim, complex_dim).swapaxes(2, 3)
 TRAINING_LOSS_KWARGS = frozenset({"multi_stft_resolution_loss_weight", "multi_stft_resolutions_window_sizes", "multi_stft_hop_size", "multi_stft_normalized", "multi_stft_window_fn"})
 REMOVED_ROFORMER_KWARGS = frozenset({"linear_transformer_depth", "linear_conformer_depth", "use_torch_checkpoint", "attention_layout", "dim_freqs_in", "sage_attention", "conv_dropout"})
 def ignore_roformer_training_kwargs(kwargs):
@@ -130,7 +132,7 @@ class RoformerRuntimeMixin(MpsBackendMixin):
             mask = mask.to(dtype=stft_repr.dtype)
         stft_repr = torch.view_as_complex(stft_repr.unsqueeze(1))
         return stft_repr * torch.view_as_complex(mask).to(dtype=stft_repr.dtype)
-def forward_roformer_mask_core(module, stft_repr):
+def split_roformer_bands(module, stft_repr):
     b, fs, model_t, complex_dim = stft_repr.shape
     # STFT stays fp32 for complex64 reconstruction. Explicit low-precision model
     # conversion must cast features at the network boundary, without autocast.
@@ -138,14 +140,23 @@ def forward_roformer_mask_core(module, stft_repr):
     weights = next(module.band_split.parameters(), None) if isinstance(module.band_split, nn.Module) else None
     if weights is not None:
         features = features.to(dtype=weights.dtype)
-    x = module.band_split(features)
+    return module.band_split(features)
+
+
+def axial_pair(x, time_layer, freq_layer):
+    b, t, f, d = x.shape
+    x = time_layer(x.swapaxes(1, 2).reshape(b * f, t, d))
+    x = x.reshape(b, f, t, d).swapaxes(1, 2)
+    return freq_layer(x.reshape(b * t, f, d)).reshape(b, t, f, d)
+
+
+def forward_roformer_mask_core(module, stft_repr):
+    x = split_roformer_bands(module, stft_repr)
     residual_store = [] if getattr(module, "skip_connection", False) else None
     for time_transformer, freq_transformer in module.layers:
         if residual_store is not None:
             for residual in residual_store: x = x + residual
-        b, t, f, d = x.shape
-        x = time_transformer(x.permute(0, 2, 1, 3).reshape(b * f, t, d)).reshape(b, f, t, d).permute(0, 2, 1, 3)
-        x = freq_transformer(x.reshape(b * t, f, d)).reshape(b, t, f, d)
+        x = axial_pair(x, time_transformer, freq_transformer)
         if residual_store is not None: residual_store.append(x)
     return mask_to_complex_shape(module._estimate_masks(module.final_norm(x)), complex_dim=2)
 def stft_roformer(module, raw_audio):

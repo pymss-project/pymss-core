@@ -1,51 +1,15 @@
-"""Pooled Mel-Band RoFormer with a lead/backing split estimator.
-
-Adapted for pymss-core from musetric/lab at commit 6daf2f3:
-  musetric_toolkit/separate_audio/roformer/pooled_mel_band_roformer.py
-  musetric_toolkit/separate_audio/roformer/lead_backing_roformer.py
-
-Copyright (c) 2025 Vladlen Popelenkov
-MIT License
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-Based on BS-RoFormer by Phil Wang (lucidrains), MIT License:
-Copyright (c) 2023 Phil Wang
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-"""
+"""Pooled Mel-Band RoFormer adapted from musetric/lab. See THIRD_PARTY_NOTICES.md."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
-from pymss_core.device import scatter_add_blocked
-from .common import (
-    RotaryEmbedding,
-    istft_roformer,
-    stft_roformer,
-)
+from .common import RotaryEmbedding, axial_pair, mask_to_complex_shape, split_roformer_bands
 from .mel_band_roformer import MelBandRoformer
 from .transformer import Attention
-from pymss_core.vendor_shims import scatter_add_equivalent
 
 
 _LEAD_BACKING_CONFIG_KEYS = frozenset(
@@ -68,31 +32,28 @@ def is_lead_backing_model_config(model_config) -> bool:
     return isinstance(model_config, Mapping) and _LEAD_BACKING_CONFIG_KEYS <= set(model_config)
 
 
-def _down(x: torch.Tensor, p: int, axis: int) -> torch.Tensor:
-    if p == 1:
+def _pool_time(x, factor, ops):
+    if factor == 1:
         return x
-    n = x.shape[axis]
-    pad = (-n) % p
+    # Pad the last partial group with its final frame, as in the training model.
+    pad = -x.shape[1] % factor
     if pad:
-        tail = x.narrow(axis, n - 1, 1)
-        x = torch.cat([x] + [tail] * pad, axis)
+        x = ops.concatenate([x] + [x[:, -1:]] * pad, 1)
+    return x.reshape(x.shape[0], -1, factor, *x.shape[2:]).mean(2)
+
+
+def _repeat(x, factor, axis, ops):
+    if factor == 1:
+        return x
     shape = list(x.shape)
-    shape[axis : axis + 1] = [shape[axis] // p, p]
-    return x.reshape(shape).mean(axis + 1)
+    shape[axis] *= factor
+    return ops.stack([x] * factor, axis + 1).reshape(shape)
 
 
-def _up(y: torch.Tensor, p: int, axis: int, n: int) -> torch.Tensor:
-    return y if p == 1 else y.repeat_interleave(p, dim=axis).narrow(axis, 0, n)
-
-
-def _merge_bands(x: torch.Tensor, first: int) -> torch.Tensor:
-    high = x[:, :, first:]
-    high = high.reshape(*high.shape[:2], high.shape[2] // 2, 2, high.shape[3]).mean(3)
-    return torch.cat([x[:, :, :first], high], 2)
-
-
-def _unmerge_bands(y: torch.Tensor, first: int) -> torch.Tensor:
-    return torch.cat([y[:, :, :first], y[:, :, first:].repeat_interleave(2, dim=2)], 2)
+def _restore_grid(x, factor, first, frames, ops):
+    if first is not None:
+        x = ops.concatenate([x[:, :, :first], _repeat(x[:, :, first:], 2, 2, ops)], 2)
+    return _repeat(x, factor, 1, ops)[:, :frames]
 
 
 class _Rotary(RotaryEmbedding):
@@ -110,24 +71,7 @@ class _Rotary(RotaryEmbedding):
         if self.positions is None:
             return (torch.arange(seq_len, device=device, dtype=dtype) + offset) * self.scale
         positions = self.positions.to(device=device, dtype=dtype)
-        return positions[-seq_len:] if positions.numel() > seq_len else positions
-
-
-class _LocalWindowAttention(Attention):
-    def __init__(self, *args, window: int, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.window = max(1, int(window))
-
-    def _use_mlx_attention_layer(self, x):
-        return False
-
-    def _use_mlx_sdpa(self, q):
-        return False
-
-    def _attention(self, q, k, v):
-        positions = torch.arange(q.shape[-2], device=q.device)
-        band = (positions[:, None] - positions[None, :]).abs() <= self.window
-        return F.scaled_dot_product_attention(q, k, v, attn_mask=band)
+        return positions[-seq_len:]
 
 
 class _BandMap(nn.Module):
@@ -166,6 +110,7 @@ class LeadBackingRoformer(MelBandRoformer):
         kwargs.pop("mask_estimator_depth", None)
         super().__init__(dim, mask_estimator_depth=1, **kwargs)
         self.zero_dc = False
+        self.match_input_audio_length = True
         self.pool = list(pool)
         self.merged_bands_from = list(merged_bands_from)
         self.mask_pool = int(mask_pool)
@@ -191,16 +136,15 @@ class LeadBackingRoformer(MelBandRoformer):
             window = max(1, int(time_window[i]) // self.pool[i]) if time_window[i] else None
             for sublayer in time_t.layers:
                 rotary = _Rotary(dim_head, scale=int(self.pool[i]))
-                if time_heads[i] != heads or window is not None:
-                    sublayer[0] = self._make_attention(
-                        dim, int(time_heads[i]), dim_head, attn_dropout, flash, rotary, window
+                if time_heads[i] != heads:
+                    sublayer[0] = Attention(
+                        dim=dim, heads=int(time_heads[i]), dim_head=dim_head,
+                        dropout=attn_dropout, flash=flash,
                     )
-                    if time_heads[i] != heads:
-                        # Upstream replaces the projection with a default-bias Linear
-                        # when narrowing the attention heads.
-                        sublayer[0].to_out[0] = nn.Linear(int(time_heads[i]) * dim_head, dim)
-                else:
-                    sublayer[0].rotary_embed = rotary
+                    # Narrow time attention uses a biased output projection.
+                    sublayer[0].to_out[0] = nn.Linear(int(time_heads[i]) * dim_head, dim)
+                sublayer[0].rotary_embed = rotary
+                sublayer[0].window = window
                 self._narrow_feed_forward(sublayer[1], dim, int(ff_hidden[i]))
             if band_map[i]:
                 self.layers[i][1] = _BandMap(dim)
@@ -220,21 +164,6 @@ class LeadBackingRoformer(MelBandRoformer):
         self.split_estimator = nn.ModuleList(
             self._split_band(dim, dim_in) for dim_in in self.mask_estimators[0].dim_inputs
         )
-
-    @staticmethod
-    def _make_attention(dim, heads, dim_head, dropout, flash, rotary, window):
-        kwargs = dict(
-            dim=dim,
-            heads=heads,
-            dim_head=dim_head,
-            dropout=dropout,
-            rotary_embed=rotary,
-            flash=flash,
-        )
-        if window is not None:
-            kwargs["window"] = window
-            return _LocalWindowAttention(**kwargs)
-        return Attention(**kwargs)
 
     @staticmethod
     def _narrow_feed_forward(ff, dim, inner):
@@ -272,98 +201,57 @@ class LeadBackingRoformer(MelBandRoformer):
             return out
         return nn.Sequential(nn.Linear(dim, self.split_hidden), nn.Tanh(), out)
 
-    def set_mps_model_backend(self, backend=None, compute_dtype=None):
-        if backend not in ("torch", "mlx_full"):
-            raise ValueError("mps_model_backend must be 'torch' or 'mlx_full'")
-        self.mps_model_backend = "torch"
-
-    def mlx_forward_mx(self, raw_audio):
-        raise NotImplementedError("LeadBackingRoformer uses the PyTorch backend")
-
-    def _pair(self, i, x):
-        time_t, band_t = self.layers[i]
-        x = x.permute(0, 2, 1, 3)
-        b, f, t, d = x.shape
-        x = time_t(x.reshape(b * f, t, d)).reshape(b, f, t, d).permute(0, 2, 1, 3)
-        b, t, f, d = x.shape
-        x = band_t(x.reshape(b * t, f, d)).reshape(b, t, f, d)
-        return x
-
-    def _detail(self, i, x, coarse):
-        parts = {"x": x, "c": coarse, "d": None if coarse is None else x - coarse}
-        features = torch.cat([parts[kind] for kind in self.detail_kinds[i]], dim=-1)
-        w, b = self.detail_paths[f"w{i}"], self.detail_paths[f"b{i}"]
-        return features @ w.to(dtype=features.dtype) + b.to(dtype=features.dtype)
-
-    def trunk(self, stft_repr):
-        batch = stft_repr.shape[0]
-        batch_arange = torch.arange(batch, device=stft_repr.device)[..., None]
-        x = stft_repr[batch_arange, self.freq_indices.to(stft_repr.device)]
-        x = x.permute(0, 2, 1, 3).reshape(batch, stft_repr.shape[2], -1)
-        x = self.band_split(x)
-
-        for i, (k, first) in enumerate(zip(self.pool, self.merged_bands_from, strict=True)):
-            with_detail = bool(self.detail_kinds[i])
-            if k == 1 and first is None:
-                y = self._pair(i, x)
-                x = y + self._detail(i, x, None) if with_detail else y
-                continue
-            frames = x.shape[1]
-            lo = _down(x, k, 1)
-            if first is not None:
-                lo = _merge_bands(lo, first)
-            change = self._pair(i, lo) - lo
-            coarse = None
-            if with_detail:
-                coarse = _up(_unmerge_bands(lo, first) if first is not None else lo, k, 1, frames)
-            if first is not None:
-                change = _unmerge_bands(change, first)
-            y = x + _up(change, k, 1, frames)
-            x = y + self._detail(i, x, coarse) if with_detail else y
-        return x
-
-    def heads(self, x):
+    def _pooled_masks(self, x, ops, run, weight):
+        """Share grid changes and mask heads across PyTorch and MLX."""
         frames = x.shape[1]
-        bands = _down(x, self.mask_pool, 1).unbind(dim=-2)
-        estimator = self.mask_estimators[0]
+        for i, (time, freq) in enumerate(self.layers):
+            factor, first = self.pool[i], self.merged_bands_from[i]
+            low = _pool_time(x, factor, ops)
+            if first is not None:
+                high = low[:, :, first:]
+                high = high.reshape(*high.shape[:2], -1, 2, high.shape[-1]).mean(3)
+                low = ops.concatenate([low[:, :, :first], high], 2)
+            y = axial_pair(low, lambda z: run(time, z), lambda z: run(freq, z))
+            if factor != 1 or first is not None:
+                y = x + _restore_grid(y - low, factor, first, frames, ops)
+            if self.detail_kinds[i]:
+                coarse = _restore_grid(low, factor, first, frames, ops)
+                parts = {"x": x, "c": coarse, "d": x - coarse}
+                features = ops.concatenate([parts[k] for k in self.detail_kinds[i]], -1)
+                y = y + (features @ weight(f"w{i}") + weight(f"b{i}"))
+            x = y
+
+        bands = _pool_time(x, self.mask_pool, ops)
         vocals, backing = [], []
-        for band, mlp, split in zip(bands, estimator.to_freqs, self.split_estimator, strict=True):
-            body, glu = mlp[0], mlp[1]
-            hidden = body[:-1](band)
-            vocals.append(glu(body[-1](hidden)))
-            backing.append(glu(split(band if self.split_hidden else hidden)))
-        masks = torch.stack([torch.cat(vocals, dim=-1), torch.cat(backing, dim=-1)], dim=1)
-        masks = _up(masks, self.mask_pool, 2, frames)
-        return masks.reshape(masks.shape[0], masks.shape[1], masks.shape[2], -1, 2).permute(0, 1, 3, 2, 4)
+        for i, (mlp, split) in enumerate(zip(self.mask_estimators[0].to_freqs, self.split_estimator, strict=True)):
+            band = bands[:, :, i]
+            body, glu = mlp
+            hidden = band
+            for layer in list(body.children())[:-1]:
+                hidden = run(layer, hidden)
+            vocals.append(run(glu, run(body[-1], hidden)))
+            backing.append(run(glu, run(split, band if self.split_hidden else hidden)))
+        masks = ops.stack([ops.concatenate(vocals, -1), ops.concatenate(backing, -1)], 1)
+        return mask_to_complex_shape(_repeat(masks, self.mask_pool, 2, ops)[:, :, :frames])
 
-    def net_forward(self, stft_repr):
-        return self.heads(self.trunk(stft_repr))
+    def _forward_mask_core(self, selected_stft_repr):
+        x = split_roformer_bands(self, selected_stft_repr)
+        return self._pooled_masks(
+            x, torch, lambda layer, z: layer(z), lambda key: self.detail_paths[key].to(x.dtype)
+        )
 
-    def _average_masks(self, masks, mix):
-        batch, stems, _, frames, _ = masks.shape
-        freq_slots = mix.shape[2]
-        if mix.device.type in ("mps", "npu") or scatter_add_blocked(mix.device):
-            masks_real = masks.to(dtype=mix.real.dtype).contiguous()
-            summed_planes = scatter_add_equivalent(masks_real, self.freq_indices, 2, freq_slots)
-            summed = torch.view_as_complex(summed_planes.contiguous())
-        else:
-            masks_complex = torch.view_as_complex(masks.contiguous()).to(dtype=mix.dtype)
-            indices = self.freq_indices[None, None, :, None].expand(batch, stems, -1, frames)
-            summed = mix.new_zeros(batch, stems, freq_slots, frames).scatter_add_(2, indices, masks_complex)
-        return summed / self.num_bands_per_channel_freq.clamp(min=1e-8)
+    def _apply_masks(self, mix, masks, ops=torch):
+        # The second mask operates on vocals, not directly on the mixture.
+        vocals = mix[:, 0] * masks[:, 0]
+        return ops.stack([vocals, vocals * masks[:, 1]], 1)
 
-    def forward(self, raw_audio):
-        stft_repr, context = stft_roformer(self, raw_audio)
-        masks = self.net_forward(stft_repr)
-        mix = torch.view_as_complex(stft_repr.unsqueeze(1).contiguous())
-        averaged = self._average_masks(masks, mix)
-        vocals = mix * averaged[:, 0:1]
-        backing = vocals * averaged[:, 1:2]
-        waves = istft_roformer(self, torch.cat([vocals, backing], dim=1), context, context.audio_length)
-        vocals_wave, backing_wave = waves[:, 0], waves[:, 1]
-        lead_wave = vocals_wave - backing_wave
-        instrumental = raw_audio - vocals_wave
-        return torch.stack([vocals_wave, backing_wave, lead_wave, instrumental], dim=1)
+    @staticmethod
+    def output_stems(raw_audio, waves, ops):
+        vocals, backing = waves[:, 0], waves[:, 1]
+        return ops.stack([vocals, backing, vocals - backing, raw_audio - vocals], 1)
+
+    def _forward_torch(self, raw_audio):
+        return self.output_stems(raw_audio, super()._forward_torch(raw_audio), torch)
 
     def separate(self, raw_audio, masks_dtype=None):
         if masks_dtype is None:

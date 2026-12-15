@@ -43,7 +43,7 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
         self._warm_group_cache(x)
         masks = self._forward_mask_core(x)
         stft_repr = torch.view_as_complex(stft_repr.unsqueeze(1))
-        num_stems = self._active_source_count()
+        num_stems = masks.shape[1]
         b, s, f, t = context.batch, num_stems, stft_repr.shape[2], stft_repr.shape[-1]
         if stft_repr.device.type in ("mps", "npu") or scatter_add_blocked(stft_repr.device):
             # Complex scatter_add_ is unavailable on these stacks; fold the bands
@@ -56,7 +56,15 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
             scatter_indices = self.freq_indices[None, None, :, None].expand(b, s, -1, t)
             masks_summed = stft_repr.new_zeros(b, s, f, t)
             masks_summed.scatter_add_(2, scatter_indices, masks)
-        return stft_repr * (masks_summed / self.num_bands_per_channel_freq.clamp(min=1e-8))
+        averaged = masks_summed / self.num_bands_per_channel_freq.clamp(min=1e-8)
+        return self._apply_masks(stft_repr, averaged)
+
+    def _apply_masks(self, mix, masks, ops=torch):
+        return mix * masks
+
+    def _forward_torch(self, raw_audio):
+        return forward_spectral_roformer(self, raw_audio, match_input_audio_length=self.match_input_audio_length)
+
     def forward(self, raw_audio):
         if self._use_mlx_full_forward(raw_audio):
             try:
@@ -65,4 +73,4 @@ class MelBandRoformer(RoformerRuntimeMixin, Module):
             except Exception as exc:
                 self._pymss_mlx_full_backend_error = repr(exc)
                 self.mps_model_backend = "torch"
-        return forward_spectral_roformer(self, raw_audio, match_input_audio_length=self.match_input_audio_length)
+        return self._forward_torch(raw_audio)

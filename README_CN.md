@@ -72,6 +72,7 @@ model.eval()
 - 使用 `get_model_from_config("auto", "config.yaml")` 可根据 YAML 识别架构；`detect_model_type(config)` 为已加载的配置提供同一识别能力。未知或冲突的架构会抛出 `ModelTypeDetectionError`，手动指定模型类型可覆盖自动识别。
 - `bs_roformer` 也可加载 BS PolarFormer checkpoint，匹配的 YAML 配置需保留 `model.use_pope: true`
 - 从 0.1.20 起，`get_model_from_config` 使用 `auto` 或 `mel_band_roformer` 时，会根据 `mel_band_roformer_duality_kara2_student` 的 YAML 自动构建 `LeadBackingRoformer`。加载权重后，`model(audio)` 按总人声、和声、主唱、伴奏的顺序返回四轨张量。`model.separate(audio)` 返回对应的字典，键为 `vocals`、`backing`、`lead`、`instrumental`。
+- 在 Apple Silicon 上，可用 `model.eval().set_mps_model_backend("mlx_full", "float32")` 启用原生 MLX，再调用 `model.mlx_forward_mx(audio)`。输入为形状 `(批次, 2, 采样点数)` 的 MLX 数组，输出形状为 `(批次, 4, 2, 采样点数)`。
 
 推理结束后，在释放模型前清理模型持有的派生缓存：
 

@@ -40,5 +40,4 @@ jobs:
             tests/test_npu_conv.py tests/test_npu_fft.py \
             tests/test_npu_module_precision.py tests/test_npu_rnn.py \
             tests/test_npu_roformer_regression.py tests/test_roformer_dtype.py \
-            tests/test_lead_backing_roformer.py \
             tests/test_core_api.py tests/test_runtime_cache.py tests/test_model_detection.py

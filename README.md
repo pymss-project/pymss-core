@@ -74,6 +74,7 @@ model.eval()
 - Use `get_model_from_config("auto", "config.yaml")` to detect the architecture from YAML. `detect_model_type(config)` exposes the same detection for an already loaded configuration. Unknown or conflicting architectures raise `ModelTypeDetectionError` (a `RuntimeError` subclass); an explicit model type overrides detection.
 - `bs_roformer` also loads BS PolarFormer checkpoints when the matching YAML sets `model.use_pope: true`.
 - Starting in 0.1.20, `get_model_from_config` with `auto` or `mel_band_roformer` recognizes the YAML for `mel_band_roformer_duality_kara2_student` and builds `LeadBackingRoformer`. After loading the weights, `model(audio)` returns a tensor with four stems in order (`vocals`, `backing`, `lead`, `instrumental`). `model.separate(audio)` returns a dictionary keyed by those names.
+- On Apple Silicon, call `model.eval().set_mps_model_backend("mlx_full", "float32")` to enable native MLX. For this model, `model.mlx_forward_mx(audio)` takes an MLX array shaped `(batch, 2, samples)` and returns `(batch, 4, 2, samples)`.
 
 After inference has finished, clear model-owned derived caches before releasing the model:
 

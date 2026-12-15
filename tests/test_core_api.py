@@ -19,6 +19,58 @@ def test_public_api_exports_core_functions():
     assert not hasattr(pymss_core, "demix")
 
 
+@pytest.fixture
+def lead_backing_model(tmp_path):
+    # Two layers exercise local attention, pooled time and merged bands.
+    path = tmp_path / "kara2.yaml"
+    model = dict(
+        dim=8, depth=2, stereo=True, num_bands=8, heads=2, dim_head=4,
+        time_transformer_depth=1, freq_transformer_depth=1, sample_rate=8000,
+        stft_n_fft=16, stft_win_length=16, stft_hop_length=4,
+        pool=[1, 2], merged_bands_from=[None, 4], time_window=[4, None],
+        time_heads=[1, 2], ff_hidden=[16, 32], band_map=[True, False],
+        detail=[None, ["d"]], mask_rank=4, mask_pool=2, mask_hidden=16, split_hidden=12,
+    )
+    path.write_text(yaml.safe_dump({"model": model, "inference": {"dim_t": 33}}))
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
+        net, config = pymss_core.get_model_from_config("auto", path)
+        assert config.inference.batch_size == 1
+        # A fresh split head is zero-initialized. Exercise nonzero backing masks.
+        with torch.no_grad():
+            for split in net.split_estimator:
+                split[-1].weight.normal_(std=0.1)
+            net.detail_paths["w1"].normal_(std=0.1)
+        return net.eval(), torch.randn(1, 2, 128), path
+
+
+def test_lead_backing_factory_and_stems(lead_backing_model):
+    model, audio, path = lead_backing_model
+    state = model.state_dict()
+    assert "layers.0.0.layers.0.0.to_out.0.bias" in state
+    assert "layers.1.0.layers.0.0.to_out.0.bias" not in state
+    restored, _ = pymss_core.get_model_from_config("mel_band_roformer", path)
+    restored.load_state_dict(state, strict=True)
+    with torch.inference_mode():
+        stems = restored.eval().separate(audio)
+    assert list(stems) == ["vocals", "backing", "lead", "instrumental"]
+    assert stems["backing"].abs().max() > 0
+    torch.testing.assert_close(stems["lead"] + stems["backing"], stems["vocals"])
+    torch.testing.assert_close(stems["vocals"] + stems["instrumental"], audio)
+
+
+def test_lead_backing_mlx_matches_torch(lead_backing_model):
+    mx = pytest.importorskip("mlx.core")
+    model, audio, _ = lead_backing_model
+    with torch.inference_mode():
+        expected = model(audio).numpy()
+    assert expected.shape == (1, 4, 2, 128)
+    for dtype, tol in [("float32", 2e-5), ("float16", 3e-3)]:
+        model.set_mps_model_backend("mlx_full", dtype)
+        actual = model.mlx_forward_mx(mx.array(audio.numpy()))
+        np.testing.assert_allclose(np.asarray(actual), expected, atol=tol, rtol=tol)
+
+
 def test_load_config_returns_attrdict(tmp_path):
     config_path = tmp_path / "config.yaml"
     config_path.write_text(

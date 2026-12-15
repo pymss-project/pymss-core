@@ -20,14 +20,15 @@ def mx():
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.float32])
-@pytest.mark.parametrize("length", [1, 31, 513])
+@pytest.mark.parametrize("length,window", [(1, None), (31, None), (513, None), (257, 32)])
 @pytest.mark.parametrize("rotary", [False, True])
-def test_attention_matches_torch_with_rotary_gates_and_query_tail(mx, dtype, length, rotary):
+def test_attention_matches_torch_with_rotary_gates_and_query_tail(mx, dtype, length, window, rotary):
     torch.manual_seed(17)
     module = Attention(16, heads=2, dim_head=8,
                        rotary_embed=RotaryEmbedding(dim=8) if rotary else None,
                        shared_qkv_bias=torch.nn.Parameter(torch.randn(48)*0.1),
                        shared_out_bias=torch.nn.Parameter(torch.randn(16)*0.1)).eval()
+    module.window = window
     audio = torch.randn(2, length, 16)
     with torch.inference_mode(): expected = module(audio).numpy()
     x = mx.array(audio.numpy(), dtype=mx.float16 if dtype == torch.float16 else mx.float32)
