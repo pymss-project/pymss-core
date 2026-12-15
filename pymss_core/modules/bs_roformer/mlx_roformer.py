@@ -1,14 +1,13 @@
 import torch
 from ..mlx_backend import (_cache_limit, conv1d, conv2d, glu, instance_norm2d, linear, maybe_eval, mx_dtype, overlap_add, param, periodic_hann_window, reflect_pad_last, silu, to_mx, to_torch)
 from . import hyperace_segm
-from .bands import contiguous_dim_groups
+from .bands import BandMap, contiguous_dim_groups
 from .bs_roformer_hyperace import BSRoformerHyperACE
 from .conformer import Conformer
 from ..mlx_backend import generic_module_forward, linear_layer
-from .common import axial_pair, mask_to_complex_shape
-from .lead_backing_roformer import LeadBackingRoformer, _BandMap
+from .common import mask_to_complex_shape
 from .mel_band_roformer import MelBandRoformer
-from .transformer import Transformer
+from .transformer import PooledTransformer, axial_pair
 from .mlx_attention import _COMPUTE_DTYPE, _mlx_attention, _mlx_feed_forward, _mlx_output_norm, _rms_norm
 torch_to_mlx_input = to_mx
 def _cache_key(params, dtype): return tuple(None if p is None else (p.data_ptr(), p._version, tuple(p.shape), dtype) for p in params)
@@ -124,7 +123,9 @@ def _mask_estimator_layers(mlp_with_glu):
     layers = []
     mlp, glu_mod = mlp_with_glu
     if not isinstance(glu_mod, torch.nn.GLU): raise TypeError("MLX RoFormer mask estimator expects nn.GLU")
-    for layer in mlp:
+    for layer in mlp.modules():
+        if isinstance(layer, torch.nn.Sequential):
+            continue
         if isinstance(layer, torch.nn.Linear):
             layers.append(("linear", layer))
         elif isinstance(layer, torch.nn.Tanh): layers.append(('tanh', None))
@@ -269,45 +270,48 @@ def _estimate_masks(module, x, dtype):
         maybe_eval(out)
         outs.append(out)
     return mx.stack(outs, axis=1)
-def _lead_backing_masks(module, x, dtype):
-    import mlx.core as mx
 
-    def run(layer, z):
-        if isinstance(layer, Transformer):
-            return _transformer(layer, z, dtype)
-        if isinstance(layer, _BandMap):
-            return z + linear_layer(layer.linear, z, dtype)
-        return generic_module_forward(layer, z, dtype, norm_fn=None)
-
-    def weight(key):
-        return param(module.detail_paths, key, module.detail_paths[key], dtype)
-
-    return module._pooled_masks(x, mx, run, weight)
+def _grid_layer(layer, x, dtype):
+    if isinstance(layer, BandMap):
+        return x + linear_layer(layer.linear, x, dtype)
+    return _sequence_model(layer, x, dtype)
 
 
 def _forward_mask_core(module, stft_repr, dtype):
+    import mlx.core as mx
     b, fs, model_t, complex_dim = stft_repr.shape
     x = _band_split(module, stft_repr.transpose(0, 2, 1, 3).reshape(b, model_t, fs * complex_dim), dtype)
-    if isinstance(module, LeadBackingRoformer):
-        return _lead_backing_masks(module, x, dtype)
     residual_store = [] if getattr(module, "skip_connection", False) else None
     if residual_store is not None and x.dtype != stft_repr.dtype:
         # Dense cross-layer skips can exceed FP16 range. Keep residuals at FFT
         # precision; attention/FFN normalize in that precision, then cast their
         # bounded activations before GEMM instead of downcasting the residual.
         x = x.astype(stft_repr.dtype)
-    for time_transformer, freq_transformer in module.layers:
+    def run(layer, z):
+        return _grid_layer(layer, z, dtype)
+
+    for index, pair in enumerate(module.layers):
         if residual_store is not None:
             for residual in residual_store: x = x + residual
-        x = axial_pair(
-            x, lambda z: _sequence_model(time_transformer, z, dtype),
-            lambda z: _sequence_model(freq_transformer, z, dtype),
-        )
+        if isinstance(pair, PooledTransformer):
+            def weight(name, i=index):
+                key = f"{name}{i}"
+                return param(module.detail_paths, key, module.detail_paths[key], dtype)
+            x = pair(x, ops=mx, run=run, weight=weight)
+        else:
+            x = axial_pair(x, *pair, run=run)
         maybe_eval(x)
         if residual_store is not None: residual_store.append(x)
     x_norm = _final_norm(module, x, dtype)
     del x
-    return mask_to_complex_shape(_estimate_masks(module, x_norm, dtype))
+    if isinstance(module, MelBandRoformer) and (module.split_estimator is not None or module.mask_pool != 1):
+        masks = module._band_masks(
+            x_norm, lambda z: _estimate_masks(module, z, dtype), mx,
+            run=lambda layer, z: generic_module_forward(layer, z, dtype, norm_fn=None),
+        )
+    else:
+        masks = _estimate_masks(module, x_norm, dtype)
+    return mask_to_complex_shape(masks)
 def _complex_from_ri(x): return x[..., 0] + (1j * x[..., 1])
 def _ri_from_complex(x): import mlx.core as mx; return mx.stack((x.real, x.imag), axis=-1)
 def _mask_stft_repr_bsr(module, stft_repr, dtype): mask = _forward_mask_core(module, stft_repr, dtype); return _complex_from_ri(stft_repr[:, None]) * _complex_from_ri(mask)
@@ -357,7 +361,7 @@ def mlx_forward_roformer_mx(module, raw_audio, dtype=_COMPUTE_DTYPE):
     mx.eval(masked)
     del stft_repr
     waves = _istft_roformer(module, masked, context, length)
-    if isinstance(module, LeadBackingRoformer):
+    if isinstance(module, MelBandRoformer):
         return module.output_stems(raw_audio, waves, mx)
     return waves
 def mlx_forward_roformer(module, raw_audio, dtype=_COMPUTE_DTYPE): return to_torch(mlx_forward_roformer_mx(module, to_mx(raw_audio, dtype=dtype), dtype), raw_audio)

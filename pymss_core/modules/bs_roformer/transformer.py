@@ -102,13 +102,17 @@ class RMSNorm(Module):
             return F.rms_norm(x, (x.shape[-1],), gamma, eps=1e-12)
         return F.normalize(x, dim=-1) * self.scale * self.gamma
 class FeedForward(Module):
-    def __init__(self, dim, mult=4, dropout=0.0): super().__init__(); self.net = nn.Sequential(RMSNorm(dim), nn.Linear(dim, int(dim * mult)), nn.GELU(), nn.Dropout(dropout), nn.Linear(int(dim * mult), dim), nn.Dropout(dropout))
+    def __init__(self, dim, mult=4, dropout=0.0, hidden=None):
+        super().__init__()
+        hidden = int(dim * mult) if hidden is None else hidden
+        self.net = nn.Sequential(RMSNorm(dim), nn.Linear(dim, hidden), nn.GELU(),
+                                 nn.Dropout(dropout), nn.Linear(hidden, dim), nn.Dropout(dropout))
     def forward(self, x): return self.net(x)
 class Attention(Module):
-    window = None
-    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, shared_qkv_bias=None, shared_out_bias=None, rotary_embed=None, flash=True, pope_embed=None):
+    def __init__(self, dim, heads=8, dim_head=64, dropout=0.0, shared_qkv_bias=None, shared_out_bias=None, rotary_embed=None, flash=True, pope_embed=None, window=None, out_bias=False):
         super().__init__()
         if rotary_embed is not None and pope_embed is not None: raise ValueError("Rotary and PoPE embeddings are mutually exclusive")
+        self.window = window
         self.pope_embed, self.use_pope = pope_embed, pope_embed is not None
         self.heads, self.flash, self.dropout, self.rotary_embed = heads, flash, dropout, rotary_embed
         self.mps_attention_backend, self.mps_mlx_min_tokens = default_mps_attention_backend(), 128
@@ -117,7 +121,7 @@ class Attention(Module):
         self.to_qkv = nn.Linear(dim, heads * dim_head * 3, bias=(shared_qkv_bias is not None))
         if shared_qkv_bias is not None: self.to_qkv.bias = shared_qkv_bias
         self.to_gates = nn.Linear(dim, heads)
-        self.to_out = nn.Sequential(nn.Linear(heads * dim_head, dim, bias=(shared_out_bias is not None)), nn.Dropout(dropout))
+        self.to_out = nn.Sequential(nn.Linear(heads * dim_head, dim, bias=(out_bias or shared_out_bias is not None)), nn.Dropout(dropout))
         if shared_out_bias is not None: self.to_out[0].bias = shared_out_bias
     def set_mps_attention_backend(self, backend=None, min_tokens=128): set_mps_attention_backend(self, backend, min_tokens)
     def set_cuda_attention_backend(self, backend=None): set_cuda_attention_backend(self, backend)
@@ -185,10 +189,16 @@ class Attention(Module):
         # eager sigmoid+mul path stays until triton-ascend closes that gap.
         return self.to_out((out.transpose(1, 2) * self.to_gates(x).sigmoid().unsqueeze(-1)).flatten(start_dim=-2))
 class Transformer(Module):
-    def __init__(self, *, dim, depth, dim_head=64, heads=8, attn_dropout=0.0, ff_dropout=0.0, ff_mult=4, norm_output=True, rotary_embed=None, flash_attn=True, shared_qkv_bias=None, shared_out_bias=None, pope_embed=None):
+    def __init__(self, *, dim, depth, dim_head=64, heads=8, attn_dropout=0.0, ff_dropout=0.0, ff_mult=4, norm_output=True, rotary_embed=None, flash_attn=True, shared_qkv_bias=None, shared_out_bias=None, pope_embed=None, window=None, out_bias=False, ff_hidden=None):
         super().__init__()
         self.use_pope = pope_embed is not None
-        self.layers = ModuleList([ModuleList([ Attention(dim=dim, dim_head=dim_head, heads=heads, dropout=attn_dropout, shared_qkv_bias=shared_qkv_bias, shared_out_bias=shared_out_bias, rotary_embed=rotary_embed, pope_embed=pope_embed, flash=flash_attn), FeedForward(dim=dim, mult=ff_mult, dropout=ff_dropout)]) for _ in range(depth)])
+        self.layers = ModuleList([ModuleList([
+            Attention(dim=dim, dim_head=dim_head, heads=heads, dropout=attn_dropout,
+                      shared_qkv_bias=shared_qkv_bias, shared_out_bias=shared_out_bias,
+                      rotary_embed=rotary_embed, pope_embed=pope_embed, flash=flash_attn,
+                      window=window, out_bias=out_bias),
+            FeedForward(dim=dim, mult=ff_mult, dropout=ff_dropout, hidden=ff_hidden),
+        ]) for _ in range(depth)])
         self.norm = RMSNorm(dim) if norm_output else nn.Identity()
         self.mps_attention_backend, self.mps_mlx_min_tokens, self.cuda_attention_backend = default_mps_attention_backend(), 128, default_cuda_attention_backend()
     def set_mps_attention_backend(self, backend=None, min_tokens=128): set_mps_attention_backend(self, backend, min_tokens, [attn for attn, _ in self.layers], keep_mlx_transformer=True)
@@ -204,3 +214,61 @@ class Transformer(Module):
                 self.set_mps_attention_backend(default_mps_attention_backend(), self.mps_mlx_min_tokens)
         for attn, ff in self.layers: x = attn(x) + x; x = ff(x) + x
         return self.norm(x)
+
+
+def pool_time(x, factor, ops):
+    if factor == 1:
+        return x
+    # Pad the last partial group with its final frame, as in the training model.
+    pad = -x.shape[1] % factor
+    if pad:
+        x = ops.concatenate([x] + [x[:, -1:]] * pad, 1)
+    return x.reshape(x.shape[0], -1, factor, *x.shape[2:]).mean(2)
+
+
+def repeat_axis(x, factor, axis, ops):
+    if factor == 1:
+        return x
+    shape = list(x.shape)
+    shape[axis] *= factor
+    return ops.stack([x] * factor, axis + 1).reshape(shape)
+
+
+def _restore_grid(x, factor, first, frames, ops):
+    if first is not None:
+        x = ops.concatenate([x[:, :, :first], repeat_axis(x[:, :, first:], 2, 2, ops)], 2)
+    return repeat_axis(x, factor, 1, ops)[:, :frames]
+
+
+def axial_pair(x, time_layer, freq_layer, run=lambda layer, z: layer(z)):
+    b, t, f, d = x.shape
+    x = run(time_layer, x.swapaxes(1, 2).reshape(b * f, t, d))
+    x = x.reshape(b, f, t, d).swapaxes(1, 2)
+    return run(freq_layer, x.reshape(b * t, f, d)).reshape(b, t, f, d)
+
+
+class PooledTransformer(ModuleList):
+    """Run an axial pair on a smaller grid and restore its residual at full resolution.
+
+    Numeric children preserve the layers.i.0 / layers.i.1 checkpoint paths.
+    """
+    def __init__(self, time, freq, pool=1, first=None, detail=None):
+        super().__init__([time, freq])
+        self.pool, self.first, self.detail = pool, first, detail
+
+    def forward(self, x, *, ops=torch, run=lambda layer, z: layer(z), weight=None):
+        frames, first = x.shape[1], self.first
+        low = pool_time(x, self.pool, ops)
+        if first is not None:
+            high = low[:, :, first:]
+            high = high.reshape(*high.shape[:2], -1, 2, high.shape[-1]).mean(3)
+            low = ops.concatenate([low[:, :, :first], high], 2)
+        y = axial_pair(low, *self, run=run)
+        if self.pool != 1 or first is not None:
+            y = x + _restore_grid(y - low, self.pool, first, frames, ops)
+        if self.detail:
+            coarse = _restore_grid(low, self.pool, first, frames, ops)
+            parts = {"x": x, "c": coarse, "d": x - coarse}
+            features = ops.concatenate([parts[k] for k in self.detail], -1)
+            y = y + (features @ weight("w") + weight("b"))
+        return y

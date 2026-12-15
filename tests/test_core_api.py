@@ -12,6 +12,20 @@ from pymss_core.modules.bs_roformer.common import SpectralContext, forward_rofor
 from pymss_core.modules.spectrogram import SubbandSTFT
 
 
+def small_roformer_config(**overrides):
+    config = dict(
+        dim=8, depth=2, stereo=True, num_bands=8, heads=2, dim_head=4,
+        time_transformer_depth=1, freq_transformer_depth=1, sample_rate=8000,
+        stft_n_fft=16, stft_win_length=16, stft_hop_length=4,
+    )
+    return config | overrides
+
+
+def split_head_output(head):
+    # split_hidden=0 builds a bare Linear; otherwise the MLP is wrapped in a Sequential.
+    return head[-1] if isinstance(head, torch.nn.Sequential) else head
+
+
 def test_public_api_exports_core_functions():
     assert callable(pymss_core.get_model_from_config)
     assert callable(pymss_core.load_checkpoint)
@@ -23,10 +37,7 @@ def test_public_api_exports_core_functions():
 def lead_backing_model(tmp_path):
     # Two layers exercise local attention, pooled time and merged bands.
     path = tmp_path / "kara2.yaml"
-    model = dict(
-        dim=8, depth=2, stereo=True, num_bands=8, heads=2, dim_head=4,
-        time_transformer_depth=1, freq_transformer_depth=1, sample_rate=8000,
-        stft_n_fft=16, stft_win_length=16, stft_hop_length=4,
+    model = small_roformer_config(
         pool=[1, 2], merged_bands_from=[None, 4], time_window=[4, None],
         time_heads=[1, 2], ff_hidden=[16, 32], band_map=[True, False],
         detail=[None, ["d"]], mask_rank=4, mask_pool=2, mask_hidden=16, split_hidden=12,
@@ -39,7 +50,7 @@ def lead_backing_model(tmp_path):
         # A fresh split head is zero-initialized. Exercise nonzero backing masks.
         with torch.no_grad():
             for split in net.split_estimator:
-                split[-1].weight.normal_(std=0.1)
+                split_head_output(split).weight.normal_(std=0.1)
             net.detail_paths["w1"].normal_(std=0.1)
         return net.eval(), torch.randn(1, 2, 128), path
 
@@ -69,6 +80,79 @@ def test_lead_backing_mlx_matches_torch(lead_backing_model):
         model.set_mps_model_backend("mlx_full", dtype)
         actual = model.mlx_forward_mx(mx.array(audio.numpy()))
         np.testing.assert_allclose(np.asarray(actual), expected, atol=tol, rtol=tol)
+
+
+SMALL_ROFORMER_CASES = {
+    "plain": {},
+    "time_pool": {"pool": 2},
+    "merge_only": {"merged_bands_from": 4},
+    "mask_pool": {"mask_pool": 2},
+    "widths": {"time_heads": [1, 2], "ff_hidden": [10, 12]},
+    "pool_merged_bands": {"pool": [1, 2], "merged_bands_from": [None, 4]},
+    "mask_rank_hidden": {"mask_rank": 4, "mask_hidden": 16},
+    "time_window": {"time_window": [4, None]},
+    "split_hidden": {"split_hidden": 12},
+    "split_hidden_zero": {"split_hidden": 0},
+    "pool_mask_rank": {"pool": [1, 2], "mask_rank": 4, "mask_hidden": 16, "mask_pool": 2},
+    "band_map": {"band_map": [True, False]},
+}
+
+
+@pytest.mark.parametrize(
+    ("case", "overrides"), list(SMALL_ROFORMER_CASES.items()), ids=list(SMALL_ROFORMER_CASES)
+)
+def test_small_config_forward_and_optional_mlx_parity(tmp_path, case, overrides):
+    path = tmp_path / f"{case}.yaml"
+    path.write_text(yaml.safe_dump({"model": small_roformer_config(**overrides)}), encoding="utf-8")
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        model, _ = pymss_core.get_model_from_config("auto", path)
+        with torch.no_grad():
+            if model.split_estimator is not None:
+                for split in model.split_estimator:
+                    split_head_output(split).weight.normal_(std=0.1)
+        audio = torch.randn(1, 2, 128)
+    model.eval()
+    with torch.inference_mode():
+        output = model(audio)
+
+    stems = getattr(model, "pymss_output_stems", None)
+    assert torch.isfinite(output).all()
+    if "mask_rank" in overrides:
+        assert model.mask_estimators[0].to_freqs[0][0][2][0].out_features == overrides["mask_rank"]
+    if "time_window" in overrides:
+        assert model.layers[0][0].layers[0][0].window == 4
+    if "band_map" in overrides:
+        assert "layers.0.1.linear.weight" in model.state_dict()
+    if overrides.get("split_hidden") is not None:
+        assert output.shape == (1, 4, 2, 128)
+        assert output[:, 1].abs().max() > 0
+        torch.testing.assert_close(output[:, 1] + output[:, 2], output[:, 0])
+        assert tuple(stems) == ("vocals", "backing", "lead", "instrumental")
+    else:
+        assert output.shape == (1, 2, 128)
+        assert stems is None
+
+    try:
+        import mlx.core as mx
+    except ImportError:
+        return
+    model.set_mps_model_backend("mlx_full", "float32")
+    actual = model.mlx_forward_mx(mx.array(audio.numpy()))
+    np.testing.assert_allclose(np.asarray(actual), output.numpy(), atol=2e-5, rtol=2e-5)
+
+
+@pytest.mark.parametrize("overrides,field", [
+    ({"pool": [2]}, "pool"),
+    ({"merged_bands_from": 3}, "merged_bands_from"),
+    ({"mask_pool": 0}, "mask_pool"),
+    ({"split_hidden": 8, "num_stems": 2}, "num_stems"),
+])
+def test_invalid_mel_components(overrides, field):
+    from pymss_core.modules.bs_roformer import MelBandRoformer
+
+    with pytest.raises(ValueError, match=field):
+        MelBandRoformer(**small_roformer_config(**overrides))
 
 
 def test_load_config_returns_attrdict(tmp_path):

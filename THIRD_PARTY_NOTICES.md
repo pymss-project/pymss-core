@@ -1,6 +1,6 @@
 # Third-party notices
 
-## LeadBackingRoformer
+## Pooled Mel-Band RoFormer and vocal split head
 
 Adapted from [musetric/lab at 6daf2f3](https://github.com/musetric/lab/tree/6daf2f3/musetric_toolkit/separate_audio/roformer)
 (`pooled_mel_band_roformer.py` and `lead_backing_roformer.py`).
