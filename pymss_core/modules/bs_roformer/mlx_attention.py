@@ -60,7 +60,12 @@ def _rotary_cos_sin(rotary_embed, seq_len, dtype):
     key = (seq_len, dtype, rotary_embed.freqs.data_ptr(), rotary_embed.freqs._version)
     if key not in cache:
         freqs = _torch_to_mlx_array(rotary_embed.freqs, torch.float32)
-        angles = mx.arange(seq_len, dtype=mx.float32)[:, None] * freqs[None]
+        positions = getattr(rotary_embed, "positions", None)
+        if positions is None:
+            positions = mx.arange(seq_len, dtype=mx.float32) * getattr(rotary_embed, "scale", 1)
+        else:
+            positions = _torch_to_mlx_array(positions, torch.float32)[-seq_len:]
+        angles = positions[:, None] * freqs[None]
         cache.clear()
         cache[key] = (mx.cos(angles).astype(dtype)[None, :, None, :], mx.sin(angles).astype(dtype)[None, :, None, :])
     return cache[key]
@@ -97,6 +102,23 @@ def _sdpa_chunked(q, k, v, scale):  # query-axis streaming: workspace bounded at
     T = q.shape[2]
     if T <= _SDPA_QUERY_CHUNK: return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
     return mx.concatenate([mx.fast.scaled_dot_product_attention(q[:, :, s : s + _SDPA_QUERY_CHUNK], k, v, scale=scale) for s in range(0, T, _SDPA_QUERY_CHUNK)], axis=2)
+def _window_attention(q, k, v, window):
+    """Bound local attention to the keys visible to each query block."""
+    import mlx.core as mx
+
+    length = q.shape[2]
+    blocks = []
+    for start in range(0, length, 128):
+        end = min(start + 128, length)
+        left, right = max(0, start - window), min(length, end + window)
+        delta = mx.arange(start, end)[:, None] - mx.arange(left, right)[None, :]
+        blocks.append(mx.fast.scaled_dot_product_attention(
+            q[:, :, start:end], k[:, :, left:right], v[:, :, left:right],
+            scale=q.shape[-1] ** -0.5, mask=mx.abs(delta) <= window,
+        ))
+    return mx.concatenate(blocks, axis=2)
+
+
 def _mlx_attention(module, x, dtype):
     import mlx.core as mx
     dtype = _mlx_dtype(torch_dtype(dtype))
@@ -111,7 +133,11 @@ def _mlx_attention(module, x, dtype):
     q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
     if module.rotary_embed is not None: q, k = _apply_rotary(q, k, module.rotary_embed, dtype)
     q, k, v = mx.swapaxes(q, 1, 2), mx.swapaxes(k, 1, 2), mx.swapaxes(v, 1, 2); mx.eval(q, k, v)
-    out = _sdpa_chunked(q, k, v, scale=q.shape[-1] ** -0.5); mx.eval(out)
+    if getattr(module, "window", None) is not None:
+        out = _window_attention(q, k, v, module.window)
+    else:
+        out = _sdpa_chunked(q, k, v, scale=q.shape[-1] ** -0.5)
+    mx.eval(out)
     del q, k, v, qkv
     out = mx.swapaxes(out, 1, 2)
     gates = _sigmoid(_linear(x_norm, cache["gate_weight"], cache["gate_bias"]))

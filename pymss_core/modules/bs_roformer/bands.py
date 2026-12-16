@@ -74,8 +74,52 @@ class BandSplit(Module):
         for start, end, _ in self._dim_groups: self._get_group_params(start, end, device, dtype)
     def forward(self, x): return self._forward_grouped(x) if (should_use_grouped_forward(self)) else torch.stack([to_feature(split_input) for split_input, to_feature in zip(x.split(self.dim_inputs, dim=-1), self.to_features)], dim=-2)
 def MLP(dim_in, dim_out, dim_hidden=None, depth=1, activation=nn.Tanh, hidden_layers=None): dim_hidden, hidden_layers = default(dim_hidden, dim_in), default(hidden_layers, max(depth - 1, 0)); dims = (dim_in, *((dim_hidden,) * hidden_layers), dim_out); return nn.Sequential(*[layer for ind, (i, o) in enumerate(pairwise(dims)) for layer in ((nn.Linear(i, o),) if ind == len(dims) - 2 else (nn.Linear(i, o), activation()))])
+class BandMap(nn.Module):
+    def __init__(self, dim: int):
+        super().__init__()
+        self.linear = nn.Linear(dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.linear(x)
+
+
+class LowRankMaskMLP(nn.Sequential):
+    """Factor the hidden projection without changing the per-band GLU layout."""
+    def __init__(self, dim, hidden, rank, out):
+        super().__init__(
+            nn.Linear(dim, hidden), nn.Tanh(),
+            nn.Sequential(nn.Linear(hidden, rank), nn.Linear(rank, hidden, bias=False)),
+            nn.Tanh(), nn.Linear(hidden, out),
+        )
+
+
+class SplitEstimator(ModuleList):
+    """Estimate a second mask from each band or its primary mask features."""
+    def __init__(self, dim, estimator, hidden):
+        super().__init__()
+        self.use_band_input = hidden > 0
+        for mlp, width in zip(estimator.to_freqs, estimator.dim_inputs, strict=True):
+            features = hidden if self.use_band_input else mlp[0][-1].in_features
+            out = nn.Linear(features, 2 * width)
+            nn.init.zeros_(out.weight)
+            nn.init.zeros_(out.bias)
+            self.append(nn.Sequential(nn.Linear(dim, hidden), nn.Tanh(), out) if hidden else out)
+
+    def forward(self, x, estimator, *, ops=torch, run=lambda layer, z: layer(z)):
+        primary, secondary = [], []
+        for i, (mlp, split) in enumerate(zip(estimator.to_freqs, self, strict=True)):
+            band = x[:, :, i]
+            body, glu = mlp
+            hidden = band
+            for layer in list(body.children())[:-1]:
+                hidden = run(layer, hidden)
+            primary.append(run(glu, run(body[-1], hidden)))
+            secondary.append(run(glu, run(split, band if self.use_band_input else hidden)))
+        return ops.stack([ops.concatenate(primary, -1), ops.concatenate(secondary, -1)], 1)
+
+
 class MaskEstimator(Module):
-    def __init__(self, dim, dim_inputs: tuple[int, ...], depth, mlp_expansion_factor=4, mlp_hidden_layers=None):
+    def __init__(self, dim, dim_inputs: tuple[int, ...], depth, mlp_expansion_factor=4, mlp_hidden_layers=None, mask_hidden=None, mask_rank=None):
         super().__init__()
         self.dim_inputs = dim_inputs
         self._dim_total = sum(dim_inputs)
@@ -87,8 +131,12 @@ class MaskEstimator(Module):
         self.use_grouped_forward = True
         # _groupable_layers_cache intentionally removed: id()-keyed caching is
         # unsafe under DataParallel replica recycling (see _groupable_layers).
-        dim_hidden = dim * mlp_expansion_factor
-        self.to_freqs = ModuleList([ nn.Sequential(MLP(dim, dim_in * 2, dim_hidden=dim_hidden, depth=depth, hidden_layers=mlp_hidden_layers), nn.GLU(dim=-1)) for dim_in in dim_inputs ])
+        dim_hidden = mask_hidden if mask_hidden is not None else dim * mlp_expansion_factor
+        def make_mlp(width):
+            if mask_rank is not None:
+                return LowRankMaskMLP(dim, dim_hidden, mask_rank, width * 2)
+            return MLP(dim, width * 2, dim_hidden=dim_hidden, depth=depth, hidden_layers=mlp_hidden_layers)
+        self.to_freqs = ModuleList([nn.Sequential(make_mlp(width), nn.GLU(dim=-1)) for width in dim_inputs])
     def clear_runtime_cache(self):
         _clear_cache_dicts(self, "_group_cache", "_layer_group_cache", "_index_cache", "_packed_layer_group_cache")
     def _groupable_layers(self, mlp_with_glu):

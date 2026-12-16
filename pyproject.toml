@@ -4,11 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymss-core"
-version = "0.1.19"
+version = "0.1.20"
 description = "Core model, configuration, and checkpoint package for music source separation."
 readme = { file = "README.md", content-type = "text/markdown" }
 requires-python = ">=3.10"
 license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [
     { name = "KitsuneX07", email = "ghast1085654218@163.com" },
 ]

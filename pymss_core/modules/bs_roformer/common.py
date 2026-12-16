@@ -3,10 +3,10 @@ import torch
 from torch import nn
 from ..mlx_backend import MpsBackendMixin
 from pymss_core.runtime_cache import _clear_cache_dicts
-from .bands import BandSplit, MaskEstimator
+from .bands import BandMap, BandSplit, MaskEstimator
 from .conformer import Conformer
 from .pope import PoPE
-from .transformer import RMSNorm, Transformer  # noqa: F401 (RMSNorm re-export is part of the package surface)
+from .transformer import PooledTransformer, RMSNorm, Transformer, axial_pair  # noqa: F401 (RMSNorm re-export is part of the package surface)
 DEFAULT_FREQS_PER_BANDS = (2,) * 24 + (4,) * 12 + (12,) * 8 + (24,) * 8 + (48,) * 8 + (128, 129)
 class SpectralContext(tuple):
     # (batch, channels, freq_bins, audio_length, stft_window, x_is_mps, x_is_npu) with named access
@@ -26,7 +26,14 @@ class SpectralContext(tuple):
     @property
     def x_is_npu(self): return self[6]
 class RotaryEmbedding(nn.Module):
-    def __init__(self, dim, theta=10000): super().__init__(); freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim)); self.freqs = nn.Parameter(freqs, requires_grad=False); self.cache = {}
+    def __init__(self, dim, theta=10000, *, scale=1, positions=None):
+        super().__init__()
+        freqs = 1.0 / (theta ** (torch.arange(0, dim, 2).float() / dim))
+        self.freqs = nn.Parameter(freqs, requires_grad=False)
+        self.cache = {}
+        self.scale = scale
+        positions = None if positions is None else torch.tensor(positions, dtype=torch.float32)
+        self.register_buffer("positions", positions, persistent=False)
     def clear_runtime_cache(self):
         self.cache.clear()
         getattr(self, "_pymss_cos_sin_cache", {}).clear()
@@ -39,7 +46,11 @@ class RotaryEmbedding(nn.Module):
             self.freqs.data = freqs.to(device=self.freqs.device, dtype=torch.float32)
         self.clear_runtime_cache()
         return result
-    def get_seq_pos(self, seq_len, device, dtype, offset=0): return torch.arange(seq_len, device=device, dtype=dtype) + offset
+    def get_seq_pos(self, seq_len, device, dtype, offset=0):
+        if self.positions is not None:
+            return self.positions[-seq_len:].to(device=device, dtype=dtype)
+        pos = torch.arange(seq_len, device=device, dtype=dtype) + offset
+        return pos if self.scale == 1 else pos * self.scale
     def forward(self, t, cache_key=None):
         if cache_key in self.cache: return self.cache[cache_key]
         t = t() if callable(t) else t
@@ -47,7 +58,9 @@ class RotaryEmbedding(nn.Module):
         if cache_key is not None: self.cache[cache_key] = freqs
         return freqs
 def default(v, d): return v if v is not None else d
-def mask_to_complex_shape(mask, complex_dim=2): b, n, t, fc = mask.shape; return mask.reshape(b, n, t, fc // complex_dim, complex_dim).permute(0, 1, 3, 2, 4)
+def mask_to_complex_shape(mask, complex_dim=2):
+    b, n, t, fc = mask.shape
+    return mask.reshape(b, n, t, fc // complex_dim, complex_dim).swapaxes(2, 3)
 TRAINING_LOSS_KWARGS = frozenset({"multi_stft_resolution_loss_weight", "multi_stft_resolutions_window_sizes", "multi_stft_hop_size", "multi_stft_normalized", "multi_stft_window_fn"})
 REMOVED_ROFORMER_KWARGS = frozenset({"linear_transformer_depth", "linear_conformer_depth", "use_torch_checkpoint", "attention_layout", "dim_freqs_in", "sage_attention", "conv_dropout"})
 def ignore_roformer_training_kwargs(kwargs):
@@ -69,6 +82,51 @@ def init_roformer_layers(module, *, depth, time_transformer_depth, freq_transfor
         time_embed, freq_embed = RotaryEmbedding(dim=dim_head), RotaryEmbedding(dim=dim_head)
     embedding_key = "pope_embed" if use_pope else "rotary_embed"
     module.layers = nn.ModuleList([nn.ModuleList([ Transformer(depth=time_transformer_depth, **{embedding_key: time_embed}, **transformer_kwargs), Transformer(depth=freq_transformer_depth, **{embedding_key: freq_embed}, **transformer_kwargs)]) for _ in range(depth)])
+
+def init_grid_layers(module, *, depth, time_depth, freq_depth, bands, kwargs,
+                     pool, merged_bands_from, time_window, time_heads, ff_hidden, band_map, detail):
+    """Build configurable axial layers, retaining the original checkpoint keys."""
+    def per_layer(name, value, default=None):
+        if isinstance(value, (tuple, list)):
+            if len(value) != depth:
+                raise ValueError(f"{name} must have one entry per layer (depth={depth})")
+            return value
+        return [default if value is None else value] * depth
+
+    dim, head_dim, heads = kwargs["dim"], kwargs["dim_head"], kwargs["heads"]
+    layers = zip(
+        per_layer("pool", pool, 1), per_layer("merged_bands_from", merged_bands_from),
+        per_layer("time_window", time_window), per_layer("time_heads", time_heads, heads),
+        per_layer("ff_hidden", ff_hidden), per_layer("band_map", band_map, False),
+        per_layer("detail", detail), strict=True,
+    )
+    module.layers = nn.ModuleList()
+    module.detail_paths = nn.ParameterDict()
+    for i, (factor, first, window, count, hidden, mapping, kinds) in enumerate(layers):
+        if factor < 1:
+            raise ValueError("pool factors must be positive")
+        positions = None
+        if first is not None:
+            if not 0 <= first <= bands or (bands - first) % 2:
+                raise ValueError("merged_bands_from must leave an even number of bands")
+            positions = list(range(first)) + [j + 0.5 for j in range(first, bands, 2)]
+        if kinds:
+            if not set(kinds) <= {"x", "c", "d"}:
+                raise ValueError("detail entries must select x, c or d")
+            module.detail_paths[f"w{i}"] = nn.Parameter(torch.zeros(len(kinds) * dim, dim))
+            module.detail_paths[f"b{i}"] = nn.Parameter(torch.zeros(dim))
+        time = Transformer(
+            depth=time_depth, rotary_embed=RotaryEmbedding(head_dim, scale=factor),
+            window=max(1, window // factor) if window else None,
+            out_bias=count != heads, ff_hidden=hidden, **dict(kwargs, heads=count),
+        )
+        freq = BandMap(dim) if mapping else Transformer(
+            depth=freq_depth, rotary_embed=RotaryEmbedding(head_dim, positions=positions),
+            ff_hidden=hidden, **kwargs,
+        )
+        module.layers.append(PooledTransformer(time, freq, factor, first, kinds))
+
+
 def init_conformer_layers(module, *, depth, time_conformer_depth, freq_conformer_depth, dim_head, transformer_kwargs, ff_mult=4, conv_expansion_factor=2, conv_kernel_size=31):
     time_rotary, freq_rotary = RotaryEmbedding(dim=dim_head), RotaryEmbedding(dim=dim_head)
     ck = dict(ff_mult=ff_mult, conv_expansion_factor=conv_expansion_factor, conv_kernel_size=conv_kernel_size, **transformer_kwargs)
@@ -130,7 +188,7 @@ class RoformerRuntimeMixin(MpsBackendMixin):
             mask = mask.to(dtype=stft_repr.dtype)
         stft_repr = torch.view_as_complex(stft_repr.unsqueeze(1))
         return stft_repr * torch.view_as_complex(mask).to(dtype=stft_repr.dtype)
-def forward_roformer_mask_core(module, stft_repr):
+def split_roformer_bands(module, stft_repr):
     b, fs, model_t, complex_dim = stft_repr.shape
     # STFT stays fp32 for complex64 reconstruction. Explicit low-precision model
     # conversion must cast features at the network boundary, without autocast.
@@ -138,14 +196,21 @@ def forward_roformer_mask_core(module, stft_repr):
     weights = next(module.band_split.parameters(), None) if isinstance(module.band_split, nn.Module) else None
     if weights is not None:
         features = features.to(dtype=weights.dtype)
-    x = module.band_split(features)
+    return module.band_split(features)
+
+
+def forward_roformer_mask_core(module, stft_repr):
+    x = split_roformer_bands(module, stft_repr)
     residual_store = [] if getattr(module, "skip_connection", False) else None
-    for time_transformer, freq_transformer in module.layers:
+    for index, pair in enumerate(module.layers):
         if residual_store is not None:
             for residual in residual_store: x = x + residual
-        b, t, f, d = x.shape
-        x = time_transformer(x.permute(0, 2, 1, 3).reshape(b * f, t, d)).reshape(b, f, t, d).permute(0, 2, 1, 3)
-        x = freq_transformer(x.reshape(b * t, f, d)).reshape(b, t, f, d)
+        if isinstance(pair, PooledTransformer):
+            def weight(name, i=index, dtype=x.dtype):
+                return module.detail_paths[f"{name}{i}"].to(dtype)
+            x = pair(x, weight=weight)
+        else:
+            x = axial_pair(x, *pair)
         if residual_store is not None: residual_store.append(x)
     return mask_to_complex_shape(module._estimate_masks(module.final_norm(x)), complex_dim=2)
 def stft_roformer(module, raw_audio):

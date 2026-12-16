@@ -1,10 +1,13 @@
 import torch
 from ..mlx_backend import (_cache_limit, conv1d, conv2d, glu, instance_norm2d, linear, maybe_eval, mx_dtype, overlap_add, param, periodic_hann_window, reflect_pad_last, silu, to_mx, to_torch)
 from . import hyperace_segm
-from .bands import contiguous_dim_groups
+from .bands import BandMap, contiguous_dim_groups
 from .bs_roformer_hyperace import BSRoformerHyperACE
 from .conformer import Conformer
+from ..mlx_backend import generic_module_forward, linear_layer
+from .common import mask_to_complex_shape
 from .mel_band_roformer import MelBandRoformer
+from .transformer import PooledTransformer, axial_pair
 from .mlx_attention import _COMPUTE_DTYPE, _mlx_attention, _mlx_feed_forward, _mlx_output_norm, _rms_norm
 torch_to_mlx_input = to_mx
 def _cache_key(params, dtype): return tuple(None if p is None else (p.data_ptr(), p._version, tuple(p.shape), dtype) for p in params)
@@ -120,7 +123,9 @@ def _mask_estimator_layers(mlp_with_glu):
     layers = []
     mlp, glu_mod = mlp_with_glu
     if not isinstance(glu_mod, torch.nn.GLU): raise TypeError("MLX RoFormer mask estimator expects nn.GLU")
-    for layer in mlp:
+    for layer in mlp.modules():
+        if isinstance(layer, torch.nn.Sequential):
+            continue
         if isinstance(layer, torch.nn.Linear):
             layers.append(("linear", layer))
         elif isinstance(layer, torch.nn.Tanh): layers.append(('tanh', None))
@@ -265,7 +270,13 @@ def _estimate_masks(module, x, dtype):
         maybe_eval(out)
         outs.append(out)
     return mx.stack(outs, axis=1)
-def _mask_to_complex_shape(mask): return mask.reshape(*mask.shape[:3], mask.shape[3] // 2, 2).transpose(0, 1, 3, 2, 4)
+
+def _grid_layer(layer, x, dtype):
+    if isinstance(layer, BandMap):
+        return x + linear_layer(layer.linear, x, dtype)
+    return _sequence_model(layer, x, dtype)
+
+
 def _forward_mask_core(module, stft_repr, dtype):
     b, fs, model_t, complex_dim = stft_repr.shape
     x = _band_split(module, stft_repr.transpose(0, 2, 1, 3).reshape(b, model_t, fs * complex_dim), dtype)
@@ -275,18 +286,35 @@ def _forward_mask_core(module, stft_repr, dtype):
         # precision; attention/FFN normalize in that precision, then cast their
         # bounded activations before GEMM instead of downcasting the residual.
         x = x.astype(stft_repr.dtype)
-    for time_transformer, freq_transformer in module.layers:
+    def run(layer, z):
+        return _grid_layer(layer, z, dtype)
+
+    for index, pair in enumerate(module.layers):
         if residual_store is not None:
             for residual in residual_store: x = x + residual
-        b, t, f, d = x.shape
-        x = _sequence_model(time_transformer, x.transpose(0, 2, 1, 3).reshape(b * f, t, d), dtype)
-        x = x.reshape(b, f, t, d).transpose(0, 2, 1, 3)
-        x = _sequence_model(freq_transformer, x.reshape(b * t, f, d), dtype).reshape(b, t, f, d)
+        if isinstance(pair, PooledTransformer):
+            import mlx.core as mx
+
+            def weight(name, i=index):
+                key = f"{name}{i}"
+                return param(module.detail_paths, key, module.detail_paths[key], dtype)
+            x = pair(x, ops=mx, run=run, weight=weight)
+        else:
+            x = axial_pair(x, *pair, run=run)
         maybe_eval(x)
         if residual_store is not None: residual_store.append(x)
     x_norm = _final_norm(module, x, dtype)
     del x
-    return _mask_to_complex_shape(_estimate_masks(module, x_norm, dtype))
+    if isinstance(module, MelBandRoformer) and (module.split_estimator is not None or module.mask_pool != 1):
+        import mlx.core as mx
+
+        masks = module._band_masks(
+            x_norm, lambda z: _estimate_masks(module, z, dtype), mx,
+            run=lambda layer, z: generic_module_forward(layer, z, dtype, norm_fn=None),
+        )
+    else:
+        masks = _estimate_masks(module, x_norm, dtype)
+    return mask_to_complex_shape(masks)
 def _complex_from_ri(x): return x[..., 0] + (1j * x[..., 1])
 def _ri_from_complex(x): import mlx.core as mx; return mx.stack((x.real, x.imag), axis=-1)
 def _mask_stft_repr_bsr(module, stft_repr, dtype): mask = _forward_mask_core(module, stft_repr, dtype); return _complex_from_ri(stft_repr[:, None]) * _complex_from_ri(mask)
@@ -307,8 +335,11 @@ def _mask_stft_repr_mbr(module, stft_repr, context, dtype):
     if masks.dtype != stft_repr.dtype:
         masks = masks.astype(stft_repr.dtype)
         mx.eval(masks)  # Drop the low-precision mask graph before DSP accumulation.
-    masks_summed = mx.zeros((context["batch"], len(module.mask_estimators), stft_repr.shape[1], stft_repr.shape[-2], 2), dtype=masks.dtype).at[:, :, freq_indices, :, :].add(masks)
-    return _complex_from_ri(stft_repr[:, None]) * _complex_from_ri(masks_summed / mx.maximum(denom, 1e-8))
+    shape = (context["batch"], masks.shape[1], stft_repr.shape[1], stft_repr.shape[-2], 2)
+    summed = mx.zeros(shape, dtype=masks.dtype).at[:, :, freq_indices, :, :].add(masks)
+    mix = _complex_from_ri(stft_repr[:, None])
+    averaged = _complex_from_ri(summed / mx.maximum(denom, 1e-8))
+    return module._apply_masks(mix, averaged, mx)
 def mlx_forward_roformer_mx(module, raw_audio, dtype=_COMPUTE_DTYPE):
     """Run MLX inference at the requested neural precision, with wider DSP/skips.
 
@@ -332,5 +363,8 @@ def mlx_forward_roformer_mx(module, raw_audio, dtype=_COMPUTE_DTYPE):
     masked = _ri_from_complex(masked)
     mx.eval(masked)
     del stft_repr
-    return _istft_roformer(module, masked, context, length)
+    waves = _istft_roformer(module, masked, context, length)
+    if isinstance(module, MelBandRoformer):
+        return module.output_stems(raw_audio, waves, mx)
+    return waves
 def mlx_forward_roformer(module, raw_audio, dtype=_COMPUTE_DTYPE): return to_torch(mlx_forward_roformer_mx(module, to_mx(raw_audio, dtype=dtype), dtype), raw_audio)

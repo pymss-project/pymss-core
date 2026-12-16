@@ -73,6 +73,17 @@ model.eval()
 
 - Use `get_model_from_config("auto", "config.yaml")` to detect the architecture from YAML. `detect_model_type(config)` exposes the same detection for an already loaded configuration. Unknown or conflicting architectures raise `ModelTypeDetectionError` (a `RuntimeError` subclass); an explicit model type overrides detection.
 - `bs_roformer` also loads BS PolarFormer checkpoints when the matching YAML sets `model.use_pope: true`.
+Starting in 0.1.20, `MelBandRoformer` supports the following optional settings with `auto` or `mel_band_roformer`. Omit them to keep the original architecture.
+
+| Settings | Effect |
+| --- | --- |
+| `pool`, `merged_bands_from`, `detail` | Pool time frames, merge pairs of high bands, or restore detail per layer. The merged range must contain an even number of bands. |
+| `time_window`, `time_heads`, `band_map`, `ff_hidden` | Set local attention windows, time heads, band mapping, and feed-forward widths. Per-layer lists must match `depth`. |
+| `mask_rank`, `mask_hidden`, `mask_pool` | Control low-rank projection, mask width, or time pooling for mask estimation independently of vocal splitting. |
+| `split_hidden` | Omit for ordinary masks. Zero reuses the input to the primary output projection. A positive width adds an independent hidden layer. Requires `num_stems=1`. |
+
+- With the matching configuration and weights for `mel_band_roformer_duality_kara2_student`, `model(audio)` returns vocals, backing, lead and instrumental in order. `model.separate(audio)` returns the same waveforms keyed by `vocals`, `backing`, `lead` and `instrumental`.
+- On Apple Silicon, call `model.eval().set_mps_model_backend("mlx_full", "float32")` to enable native MLX. For this model, `model.mlx_forward_mx(audio)` takes an MLX array shaped `(batch, 2, samples)` and returns `(batch, 4, 2, samples)`.
 
 After inference has finished, clear model-owned derived caches before releasing the model:
 

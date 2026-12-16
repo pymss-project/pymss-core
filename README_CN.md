@@ -71,6 +71,17 @@ model.eval()
 
 - 使用 `get_model_from_config("auto", "config.yaml")` 可根据 YAML 识别架构；`detect_model_type(config)` 为已加载的配置提供同一识别能力。未知或冲突的架构会抛出 `ModelTypeDetectionError`，手动指定模型类型可覆盖自动识别。
 - `bs_roformer` 也可加载 BS PolarFormer checkpoint，匹配的 YAML 配置需保留 `model.use_pope: true`
+从 0.1.20 起，`MelBandRoformer` 可以按需组合以下配置，`model_type` 使用 `auto` 或 `mel_band_roformer`。省略这些字段时沿用原有网络。
+
+| 配置 | 作用 |
+| --- | --- |
+| `pool`, `merged_bands_from`, `detail` | 按层配置时间池化、高频频带合并和细节恢复。合并区间的频带数必须为偶数。 |
+| `time_window`, `time_heads`, `band_map`, `ff_hidden` | 调整局部注意力窗口、时间注意力头数、频带映射和前馈层宽度。逐层列表的长度应等于 `depth`。 |
+| `mask_rank`, `mask_hidden`, `mask_pool` | 设置低秩投影、掩码隐藏层宽度或掩码预测的时间池化。三者均不要求和声预测头。 |
+| `split_hidden` | 省略时不启用二级分离。设为 0 时复用主掩码输出层的输入，正整数表示独立隐藏层的宽度。要求 `num_stems=1`。 |
+
+- 以 `mel_band_roformer_duality_kara2_student` 为例，加载匹配的配置和权重后，`model(audio)` 依次返回总人声、和声、主唱和伴奏。`model.separate(audio)` 返回以 `vocals`、`backing`、`lead`、`instrumental` 为键的字典。
+- 在 Apple Silicon 上，可用 `model.eval().set_mps_model_backend("mlx_full", "float32")` 启用原生 MLX，再调用 `model.mlx_forward_mx(audio)`。输入为形状 `(批次, 2, 采样点数)` 的 MLX 数组，输出形状为 `(批次, 4, 2, 采样点数)`。
 
 推理结束后，在释放模型前清理模型持有的派生缓存：
 

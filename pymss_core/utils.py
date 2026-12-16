@@ -37,4 +37,9 @@ def get_model_from_config(model_type, config_path, model_kwargs_override=None):
         # Architecture labels are configuration metadata, not constructor arguments.
         for key in ("type", "model_type", "architecture"): model_kwargs.pop(key, None)
     model_kwargs.update(model_kwargs_override or {})
-    return cls(**model_kwargs), config
+    model = cls(**model_kwargs)
+    if getattr(model, "pymss_output_stems", None):
+        if "inference" not in config:
+            config.inference = {}
+        config.inference.setdefault("batch_size", 1)
+    return model, config
