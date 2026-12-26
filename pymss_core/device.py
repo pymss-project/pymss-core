@@ -650,8 +650,9 @@ def prepare_device_alias(alias: str) -> str:
     available = getattr(module, "is_available", None)
     if callable(available) and not available():
         return device_type
-    # PrivateUse1 backends do not set a current device on their own.
-    set_current_vendor_device(device_type)
+    # PrivateUse1 needs an initial device. CUDA already has the caller's selection.
+    if device_type != "cuda":
+        set_current_vendor_device(device_type)
     # Kernel gaps that every model would otherwise have to work around.
     from pymss_core.vendor_shims import install_vendor_shims
 

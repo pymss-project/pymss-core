@@ -1444,21 +1444,21 @@ def install_matmul_guard_shim() -> bool:
 
     original = torch.matmul
 
-    def matmul(a, b, *args, **kwargs):
+    def matmul(input, other, *args, **kwargs):
         try:
-            return original(a, b, *args, **kwargs)
+            return original(input, other, *args, **kwargs)
         except RuntimeError as error:
-            if getattr(a, "device", None) is None or a.device.type != "supa":
+            if getattr(input, "device", None) is None or input.device.type != "supa":
                 raise
             if "no valid backend" not in str(error) and "Sublas" not in str(error):
                 raise
-        if torch.is_complex(a) or torch.is_complex(b):
-            ar, ai = torch.real(a), torch.imag(a)
-            br, bi = torch.real(b), torch.imag(b)
+        if torch.is_complex(input) or torch.is_complex(other):
+            ar, ai = torch.real(input), torch.imag(input)
+            br, bi = torch.real(other), torch.imag(other)
             real = original(ar, br) - original(ai, bi)
             imag = original(ar, bi) + original(ai, br)
             return torch.complex(real, imag)
-        return original(a.cpu(), b.cpu()).to(a.device)
+        return original(input.cpu(), other.cpu()).to(input.device)
 
     matmul._vendor_shim = True
     matmul._pymss_original = original
@@ -1675,10 +1675,10 @@ def install_fold_shim() -> bool:
     import torch.nn.functional as F
 
     def _cpu_variant(original):
-        def wrapper(tensor, *args, **kwargs):
-            if getattr(tensor, "device", None) is not None and tensor.device.type == "supa":
-                return original(tensor.cpu(), *args, **kwargs).to(tensor.device)
-            return original(tensor, *args, **kwargs)
+        def wrapper(input, *args, **kwargs):
+            if getattr(input, "device", None) is not None and input.device.type == "supa":
+                return original(input.cpu(), *args, **kwargs).to(input.device)
+            return original(input, *args, **kwargs)
         wrapper._vendor_shim = True
         wrapper._pymss_original = original
         return wrapper
@@ -1734,10 +1734,10 @@ def install_complex_view_shim() -> bool:
         return False
     original = torch.view_as_complex
 
-    def view_as_complex(tensor):
-        if tensor.dtype == torch.bfloat16 and tensor.device.type == "supa":
-            return original(tensor.float())
-        return original(tensor)
+    def view_as_complex(input):
+        if input.dtype == torch.bfloat16 and input.device.type == "supa":
+            return original(input.float())
+        return original(input)
 
     view_as_complex._vendor_shim = True
     view_as_complex._pymss_original = original
@@ -1880,6 +1880,7 @@ def install_vendor_shims(
         conv1d: ``False`` when grouped conv1d must be split per group.
         complex_cat: ``True`` when complex ``torch.cat`` must go via the planes.
         fft: ``True`` when ``torch.fft.rfft``/``irfft`` must be replaced.
+        fft_dtype: ``True`` when half-precision FFT inputs need promotion to fp32.
         std: ``True`` when ``Tensor.std`` must be rebuilt from ``var``.
         cpu: ``True`` when a non-contiguous host copy must go via ``contiguous``.
         sdpa: ``True`` when fused attention must be expressed as matmuls.
@@ -1898,11 +1899,14 @@ def install_vendor_shims(
     """
     if device_type in ("cpu", "meta"):
         return []
-    wanted = ["complex_view", "linear_dtype", "embedding", "matmul_guard", "layer_norm", "layernorm_module", "conv_transpose1d"]
-    if not fold_exact:
-        # The exact variant below also replaces F.fold, so installing the SUPA
-        # CPU-roundtrip wrapper first would only stack two pass-throughs.
-        wanted.append("fold")
+    wanted = []
+    if device_type == "supa":
+        wanted.extend([
+            "complex_view", "linear_dtype", "embedding", "matmul_guard",
+            "layer_norm", "layernorm_module", "conv_transpose1d",
+        ])
+        if not fold_exact:
+            wanted.append("fold")
     if not complex_mul:
         wanted.append("complex_mul")
     if not complex_reshape:

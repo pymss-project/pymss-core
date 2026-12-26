@@ -68,6 +68,33 @@ def test_unavailable_musa_does_not_install_global_shims(monkeypatch):
     assert not shims.installed_shims()
 
 
+@pytest.mark.parametrize('alias,name,expected', [
+    ('iluvatar', 'Iluvatar MR-V100', {'fft_dtype'}),
+    ('metax', 'MetaX C500', {'fft_dtype'}),
+    ('hygon', 'Hygon DCU Z100L', {'fft_dtype'}),
+    ('cuda', 'NVIDIA GeForce RTX 4090', set()),
+    ('rocm', 'AMD Instinct MI250', set()),
+])
+def test_prepare_cuda_alias_preserves_device_and_limits_shims(monkeypatch, alias, name, expected):
+    selected = []
+    monkeypatch.delenv('PYMSS_DEVICE_BACKEND', raising=False)
+    monkeypatch.delenv('PYMSS_DEVICE_INDEX', raising=False)
+    monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 2)
+    monkeypatch.setattr(torch.cuda, 'get_device_name', lambda index=0: name)
+    monkeypatch.setattr(torch.cuda, 'set_device', selected.append)
+    monkeypatch.setattr(torch.version, 'hip', '6.0' if alias in ('rocm', 'hygon') else None, raising=False)
+
+    assert device.prepare_device_alias(alias) == 'cuda'
+    assert selected == []
+    assert shims.installed_shims() == expected
+    if 'fft_dtype' in expected:
+        # Simulate the CUDA operand but run the promoted transform on CPU.
+        half = torch.ones(4, dtype=torch.float16)
+        operand = SimpleNamespace(device=torch.device('cuda:1'), dtype=half.dtype, float=half.float)
+        torch.testing.assert_close(torch.fft.rfft(operand), torch.tensor([4 + 0j, 0j, 0j]))
+
+
 @pytest.mark.parametrize('available', [False, True])
 def test_prepare_checks_availability_on_plugin_without_torch_namespace(monkeypatch, available):
     module = SimpleNamespace(is_available=lambda: available)
@@ -79,6 +106,15 @@ def test_prepare_checks_availability_on_plugin_without_torch_namespace(monkeypat
 
 def test_unknown_alias_preserves_the_public_extension_contract():
     assert device.prepare_device_alias('custom_backend') == 'custom_backend'
+
+
+def test_supa_shims_preserve_cpu_keyword_calls():
+    shims.install_vendor_shims('supa')
+    x = torch.arange(4, dtype=torch.float32).reshape(2, 2)
+    assert torch.equal(torch.matmul(input=x, other=x), x @ x)
+    assert torch.equal(torch.view_as_complex(input=x), torch.tensor([1j, 2 + 3j]))
+    folded = F.fold(input=x.reshape(1, 1, 4), output_size=(2, 2), kernel_size=1)
+    assert torch.equal(folded, x[None, None])
 
 
 def test_fft_dtype_shim_only_promotes_registered_backends(monkeypatch):
