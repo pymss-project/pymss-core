@@ -135,6 +135,64 @@ def test_supa_shims_preserve_cpu_keyword_calls():
     assert torch.equal(folded, x[None, None])
 
 
+@pytest.fixture
+def supa_matmul(monkeypatch):
+    # Exercise both fallback branches with CPU tensors and a simulated device tag.
+    class Device(str):
+        type = "supa"
+
+    class Operand(torch.Tensor):
+        @property
+        def device(self):
+            return Device("cpu")
+
+        def cpu(self):
+            return self.as_subclass(torch.Tensor)
+
+    native = torch.matmul
+
+    def vendor(a, b, **kwargs):
+        if a is left:
+            raise RuntimeError("no valid backend: Matmul")
+        return native(a, b, **kwargs)
+
+    def operands(dtype):
+        nonlocal left
+        left = torch.ones(2, 2, dtype=dtype).as_subclass(Operand)
+        return left, torch.ones_like(left)
+
+    left = None
+    monkeypatch.setattr(torch, "matmul", vendor)
+    shims.install_matmul_guard_shim()
+    return operands
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_supa_matmul_fallback_writes_supplied_output(supa_matmul, dtype):
+    a, b = supa_matmul(dtype)
+    expected = torch.full_like(a, 2)
+    assert torch.equal(torch.matmul(a, b), expected)
+    out = torch.zeros_like(a).T
+    assert torch.matmul(input=a, other=b, out=out) is out
+    assert torch.equal(out, expected)
+    out.zero_()
+    assert torch.matmul(a, b, out=out) is out
+    assert torch.equal(out, expected)
+    empty = a.new_empty(0)
+    assert torch.matmul(a, b, out=empty) is empty
+    assert torch.equal(empty, expected)
+
+
+def test_supa_matmul_fallback_rejects_incompatible_output(supa_matmul):
+    a, b = supa_matmul(torch.float32)
+    for out in (a.new_zeros(2, 1), torch.zeros_like(a, dtype=torch.int32), torch.zeros_like(a, requires_grad=True)):
+        with pytest.raises(RuntimeError):
+            torch.matmul(a, b, out=out)
+        assert torch.count_nonzero(out) == 0
+    with pytest.raises(RuntimeError, match="Expected out"):
+        torch.matmul(a, b, out=torch.empty(2, 2, device="meta"))
+
+
 @pytest.mark.parametrize("device_type", ["supa", "xla"])
 def test_complex_shims_preserve_cpu_mul_keywords_and_out(device_type):
     x = torch.arange(4, dtype=torch.float32)

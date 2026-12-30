@@ -41,6 +41,21 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float, complex)) and not isinstance(value, bool)
 
 
+def _write_out(result, out, device, *, allow_cast=False):
+    """Write a fallback result without implicit broadcasting or detaching gradients."""
+    if torch.is_grad_enabled() and (result.requires_grad or out.requires_grad):
+        raise RuntimeError("out= does not support automatic differentiation")
+    if out.device != device:
+        raise RuntimeError(f"Expected out on {device}, got {out.device}")
+    if out.dtype != result.dtype and not (allow_cast and torch.can_cast(result.dtype, out.dtype)):
+        raise RuntimeError(f"Cannot write {result.dtype} result to {out.dtype} output")
+    if out.shape != result.shape:
+        if out.numel():
+            raise RuntimeError(f"Expected output shape {result.shape}, got {out.shape}")
+        out.resize_(result.shape)
+    return out.copy_(result)
+
+
 def complex_planes_product(a, b) -> torch.Tensor:
     """Multiply with at least one complex operand using only real kernels.
 
@@ -1453,13 +1468,20 @@ def install_matmul_guard_shim() -> bool:
                 raise
             if "no valid backend" not in str(error) and "Sublas" not in str(error):
                 raise
+            if input.device != other.device or input.dtype != other.dtype:
+                raise
+        out = kwargs.get("out")
         if torch.is_complex(input) or torch.is_complex(other):
             ar, ai = torch.real(input), torch.imag(input)
             br, bi = torch.real(other), torch.imag(other)
             real = original(ar, br) - original(ai, bi)
             imag = original(ar, bi) + original(ai, br)
-            return torch.complex(real, imag)
-        return original(input.cpu(), other.cpu()).to(input.device)
+            result = torch.complex(real, imag)
+        else:
+            result = original(input.cpu(), other.cpu())
+            if out is None:
+                return result.to(input.device)
+        return result if out is None else _write_out(result, out, input.device)
 
     matmul._vendor_shim = True
     matmul._pymss_original = original
