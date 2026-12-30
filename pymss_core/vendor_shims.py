@@ -1333,8 +1333,8 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
 
     DTK/hipFFT rejects half-precision transforms outright ("hipFFT doesn't
     support transforms of type: Half", scnet/mdx23c on Z100L). The transform
-    itself is supported in fp32, so promote the operand, run the vendor FFT,
-    and cast real outputs back.
+    itself is supported in fp32, so promote the operand and run the vendor FFT.
+    ISTFT of a promoted complex spectrum keeps the transform's output dtype.
     """
     _fft_dtype_devices.add(device_type)
     if "fft_dtype" in _installed:
@@ -1374,25 +1374,23 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
     original_istft = torch.istft
 
     def _promote(tensor):
-        """Return an fp32/complex64 operand for half/complex32 inputs."""
+        """Return the operand and any real input dtype to restore."""
+        if not applies(tensor):
+            return tensor, None
         if tensor.dtype in (torch.float16, torch.bfloat16):
             return tensor.float(), tensor.dtype
         if tensor.is_complex() and tensor.dtype == torch.complex32:
-            return torch.view_as_complex(torch.view_as_real(tensor).float()), torch.complex32
+            return torch.view_as_complex(torch.view_as_real(tensor).float()), None
         return tensor, None
 
     def stft(input, *args, **kwargs):
-        promoted, kind = _promote(input)
-        if kind is not None and applies(input):
-            return original_stft(promoted, *args, **kwargs)
-        return original_stft(input, *args, **kwargs)
+        promoted, _ = _promote(input)
+        return original_stft(promoted, *args, **kwargs)
 
     def istft(input, *args, **kwargs):
-        promoted, kind = _promote(input)
-        if kind is not None and applies(input):
-            out = original_istft(promoted, *args, **kwargs)
-            return out.to(input.dtype if kind is torch.complex32 else kind) if out.is_floating_point() else out
-        return original_istft(input, *args, **kwargs)
+        promoted, real_dtype = _promote(input)
+        out = original_istft(promoted, *args, **kwargs)
+        return out.to(real_dtype) if real_dtype is not None and out.is_floating_point() else out
 
     stft._vendor_shim = True
     stft._pymss_original = original_stft

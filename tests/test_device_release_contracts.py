@@ -117,6 +117,48 @@ def test_supa_shims_preserve_cpu_keyword_calls():
     assert torch.equal(folded, x[None, None])
 
 
+@pytest.mark.parametrize("return_complex", [False, True])
+def test_fft_dtype_istft_preserves_promoted_result(monkeypatch, return_complex):
+    # Simulate a vendor operand while running the transform on real CPU tensors.
+    window = torch.hann_window(16)
+    signal = torch.linspace(-0.8, 0.8, 64)
+    options = dict(n_fft=16, hop_length=4, window=window, onesided=False)
+    spectrum = torch.stft(signal, **options, return_complex=True)
+    planes = torch.view_as_real(spectrum).half()
+    expected = torch.istft(torch.view_as_complex(planes.float()), **options, return_complex=return_complex)
+    operand = SimpleNamespace(device=torch.device("cuda:1"), dtype=torch.complex32, is_complex=lambda: True)
+    view_as_real = torch.view_as_real
+    monkeypatch.setattr(torch, "view_as_real", lambda x: planes if x is operand else view_as_real(x))
+    shims.install_fft_dtype_shim("cuda")
+    actual = torch.istft(input=operand, **options, return_complex=return_complex)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_scnet_amp_with_fft_dtype_returns_real_waveforms(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    from pymss_core.modules.scnet.scnet import SCNet
+
+    monkeypatch.setenv("PYMSS_DEVICE_BACKEND", "iluvatar")
+    device.prepare_device_alias("iluvatar")
+    model = SCNet(sources=["vocals"], num_dplayer=2).eval().to("cuda")
+    audio = torch.randn(1, 2, 16384, device="cuda") * 0.1
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16):
+        output = model(audio)
+    assert output.shape == (1, 1, 2, 16384)
+    assert output.dtype == torch.float32
+    assert torch.isfinite(output).all()
+
+
+@pytest.mark.parametrize("op", ["stft", "istft"])
+def test_fft_dtype_leaves_unregistered_inputs_untouched(monkeypatch, op):
+    operand = torch.ones(4, dtype=torch.float16)
+    monkeypatch.setattr(operand, "float", lambda: pytest.fail("unexpected promotion of a CPU tensor"))
+    monkeypatch.setattr(torch, op, lambda input: input)
+    shims.install_fft_dtype_shim("cuda")
+    assert getattr(torch, op)(input=operand) is operand
+
+
 def test_fft_dtype_shim_only_promotes_registered_backends(monkeypatch):
     calls = []
 
