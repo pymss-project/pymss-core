@@ -622,6 +622,9 @@ def set_current_vendor_device(device_type: str, index: int | None = None) -> int
 def prepare_device_alias(alias: str) -> str:
     """Import the vendor extension for ``alias`` and return the device type.
 
+    CUDA aliases preserve the current device, even when ``PYMSS_DEVICE_INDEX``
+    is set. Private backends that need an initial device use that index or 0.
+
     Every domestic vendor needs its extension imported before the backend is
     registered on ``torch`` (``torch_npu``, ``torch_gcu``, ``torch_mlu``,
     ``torch_br``).  Imports are best-effort: an ImportError is reported to the

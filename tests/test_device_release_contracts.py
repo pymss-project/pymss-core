@@ -60,6 +60,24 @@ def test_prepare_musa_imports_plugin_and_selects_current_device(monkeypatch):
     assert 'fft_dtype' in shims.installed_shims()
 
 
+def test_device_index_initializes_private_backend_but_leaves_cuda_selection_alone(monkeypatch):
+    selected = []
+    monkeypatch.delenv("PYMSS_DEVICE_BACKEND", raising=False)
+    monkeypatch.setenv("PYMSS_DEVICE_INDEX", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index=0: "Iluvatar MR-V100")
+    monkeypatch.setattr(torch.cuda, "set_device", selected.append)
+    assert device.prepare_device_alias("iluvatar") == "cuda"
+    assert selected == []
+
+    module = SimpleNamespace(is_available=lambda: True, device_count=lambda: 2, set_device=selected.append)
+    monkeypatch.setattr(torch, "musa", module, raising=False)
+    monkeypatch.setitem(sys.modules, "torch_musa", module)
+    assert device.prepare_device_alias("musa") == "musa"
+    assert selected == [1]
+
+
 def test_unavailable_musa_does_not_install_global_shims(monkeypatch):
     module = SimpleNamespace(is_available=lambda: False)
     monkeypatch.setattr(torch, 'musa', module, raising=False)
