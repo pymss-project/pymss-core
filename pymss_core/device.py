@@ -383,7 +383,7 @@ _DEVICE_TYPE_VENDOR: dict[str, str] = {
     "cpu": CPU,
 }
 
-_cache: dict[str, DeviceProfile] = {}
+_cache: dict[tuple[str, int | None], DeviceProfile] = {}
 
 
 def _env_flag(name: str) -> bool | None:
@@ -394,26 +394,30 @@ def _env_flag(name: str) -> bool | None:
     return raw.strip().lower() not in ("0", "false", "no", "off")
 
 
-def _device_type_of(device) -> str:
-    """Normalise ``device`` (str, ``torch.device``, tensor, ``None``) to a type."""
+def _device_key(device) -> tuple[str, int | None]:
+    """CUDA-compatible vendors can differ by index. Private types identify their vendor."""
     if device is None:
-        return "cuda" if torch.cuda.is_available() else "cpu"
-    if isinstance(device, torch.Tensor):
-        return device.device.type
+        device = "cuda" if torch.cuda.is_available() else "cpu"
     try:
-        return torch.device(device).type
+        resolved = device.device if isinstance(device, torch.Tensor) else torch.device(device)
     except (TypeError, RuntimeError):
         # Backends that are not registered in this build (``"npu:0"`` on a CUDA
         # host) cannot be parsed by torch.device; fall back to the type prefix so
         # the profile is still resolvable in tests and on mixed hosts.
         prefix = str(device).split(":", 1)[0].strip().lower()
-        return prefix or "cpu"
+        return prefix or "cpu", None
+    if resolved.type != "cuda":
+        return resolved.type, None
+    index = resolved.index
+    if index is None and torch.cuda.is_initialized():
+        index = torch.cuda.current_device()
+    return "cuda", index
 
 
-def _cuda_device_name() -> str:
+def _cuda_device_name(index: int | None = None) -> str:
     try:
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            return str(torch.cuda.get_device_name(0)).lower()
+            return str(torch.cuda.get_device_name(index)).lower()
     except Exception:  # a half-initialised vendor backend must not break detection
         return ""
     return ""
@@ -425,7 +429,7 @@ def _matches_keyword(name: str, keyword: str) -> bool:
     return keyword in name
 
 
-def detect_vendor(device_type: str) -> str:
+def detect_vendor(device_type: str, index: int | None = None) -> str:
     """Best-effort vendor detection for a torch device type.
 
     ``PYMSS_DEVICE_BACKEND`` wins over every probe for accelerators.  Host
@@ -435,6 +439,7 @@ def detect_vendor(device_type: str) -> str:
 
     Args:
         device_type: ``torch.device(...).type`` of the target device.
+        index: CUDA device index. Omit to query the current device.
 
     Returns:
         Vendor key; defaults to :data:`NVIDIA` for ``"cuda"`` and :data:`CPU`
@@ -449,7 +454,7 @@ def detect_vendor(device_type: str) -> str:
     if device_type != "cuda":
         return CPU
 
-    name = _cuda_device_name()
+    name = _cuda_device_name(index)
     for vendor, keywords in _VENDOR_KEYWORDS:
         if any(_matches_keyword(name, keyword) for keyword in keywords):
             return vendor
@@ -489,12 +494,12 @@ def device_profile(device=None) -> DeviceProfile:
     Returns:
         The matching :class:`DeviceProfile`.
     """
-    device_type = _device_type_of(device)
-    cached = _cache.get(device_type)
+    key = _device_key(device)
+    cached = _cache.get(key)
     if cached is not None:
         return cached
-    profile = _with_overrides(_PROFILES[detect_vendor(device_type)])
-    _cache[device_type] = profile
+    profile = _with_overrides(_PROFILES[detect_vendor(*key)])
+    _cache[key] = profile
     return profile
 
 
@@ -565,7 +570,7 @@ def apply_vendor_env(device_or_vendor) -> dict[str, str]:
     Returns:
         The variables that were set, for logging.
     """
-    vendor = device_or_vendor if device_or_vendor in _PROFILES else detect_vendor(_device_type_of(device_or_vendor))
+    vendor = device_or_vendor if device_or_vendor in _PROFILES else detect_vendor(*_device_key(device_or_vendor))
     if _env_flag("PYMSS_VENDOR_ENV") is False:
         return {}
     applied: dict[str, str] = {}

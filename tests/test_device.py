@@ -206,11 +206,35 @@ def test_prepare_device_alias_reports_missing_plugin():
 
 def test_profile_is_cached_until_cleared(monkeypatch):
     _fake_cuda(monkeypatch, "MetaX C500")
-    first = device_profile("cuda")
-    assert device_profile("cuda:1") is first
-    clear_device_cache()
+    assert device_profile("cuda:0").vendor == METAX
     _fake_cuda(monkeypatch, "Hygon DCU Z100L")
-    assert device_profile("cuda").vendor == HYGON
+    assert device_profile("cuda:0").vendor == METAX
+    clear_device_cache()
+    assert device_profile("cuda:0").vendor == HYGON
+
+
+def test_cuda_profiles_follow_current_and_explicit_indices(monkeypatch):
+    _fake_cuda(monkeypatch, "", count=2)
+    names = ["NVIDIA RTX 3070", "MetaX C500"]
+    current = 1
+    probes = []
+
+    def get_name(index=None):
+        index = current if index is None else index
+        probes.append(index)
+        return names[index]
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_name", get_name)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: current)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda index: pytest.fail("unexpected device switch"))
+    assert device_profile("cuda").vendor == METAX
+    assert device_profile(torch.device("cuda:0")).vendor == NVIDIA
+    current = 0
+    assert device_profile("cuda").vendor == NVIDIA
+    assert device_profile("cuda:1").vendor == METAX
+    assert probes == [1, 0]
 
 
 def test_biren_profile_matches_the_measured_birensupa_stack():
