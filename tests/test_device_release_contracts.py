@@ -117,6 +117,53 @@ def test_supa_shims_preserve_cpu_keyword_calls():
     assert torch.equal(folded, x[None, None])
 
 
+@pytest.mark.parametrize("device_type", ["supa", "xla"])
+def test_complex_shims_preserve_cpu_mul_keywords_and_out(device_type):
+    x = torch.arange(4, dtype=torch.float32)
+    expected = x * 2
+    out = torch.empty_like(x)
+    shims.install_vendor_shims(device_type, complex_mul=False, complex_reshape=False)
+    assert torch.equal(torch.mul(input=x, other=2), expected)
+    assert torch.mul(x, other=2, out=out) is out
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("device_type", ["supa", "xla"])
+def test_complex_shims_preserve_cpu_shape_and_dtype_overloads(device_type):
+    x = torch.arange(4, dtype=torch.float32)
+    z = torch.complex(x, x)
+    expected = z.view(torch.float32)
+    shims.install_vendor_shims(device_type, complex_mul=False, complex_reshape=False)
+    assert torch.equal(x.reshape(shape=(2, 2)), x.reshape(2, 2))
+    assert torch.equal(x.view(size=[2, 2]), x.view(2, 2))
+    assert torch.equal(z.view(dtype=torch.float32), expected)
+    assert torch.equal(z.view(torch.float32), expected)
+
+
+def test_complex_device_shape_keywords_and_dtype_views():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    x = torch.arange(6, dtype=torch.float32, device="cuda")
+    z = torch.complex(x, x)
+    expected = z.reshape(2, 3)
+    planes = z.view(torch.float32)
+    mask = torch.tensor([2., 3., 4.], device="cuda")
+    product = expected * mask
+    shims.install_complex_reshape_shim()
+    shims.install_complex_mul_shim()
+    assert torch.equal(z.reshape(shape=(2, 3)), expected)
+    assert torch.equal(z.reshape([2, 3]), expected)
+    assert torch.equal(z.view(size=expected.shape), expected)
+    assert torch.equal(z.view(2, 3), expected)
+    assert torch.equal(z.view(dtype=torch.float32), planes)
+    assert torch.equal(z.view(torch.float32), planes)
+    assert torch.equal(torch.mul(input=z, other=2), z + z)
+    assert torch.equal(torch.mul(input=expected, other=mask), product)
+    assert expected.T.view(size=(3, 2)).data_ptr() == expected.data_ptr()
+    with pytest.raises(RuntimeError):
+        expected.T.view(size=(-1,))
+
+
 @pytest.mark.parametrize("return_complex", [False, True])
 def test_fft_dtype_istft_preserves_promoted_result(monkeypatch, return_complex):
     # Simulate a vendor operand while running the transform on real CPU tensors.

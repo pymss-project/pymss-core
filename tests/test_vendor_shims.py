@@ -38,6 +38,14 @@ class TestComplexPlanesProduct:
         spec = torch.randn(3, 5, 7, dtype=torch.complex64)
         assert complex_planes_product(mask, spec).shape == (3, 5, 7)
 
+    @pytest.mark.parametrize("mask_shape", [(2,), (1, 2), (3, 1, 2)])
+    def test_broadcast_aligns_trailing_axes_before_complex_planes(self, mask_shape):
+        spec = torch.tensor([[1 + 2j, 2 + 3j], [4 + 5j, 6 + 7j]])
+        mask = torch.tensor([2., 3.]).expand(mask_shape)
+        expected = spec * mask
+        assert torch.equal(complex_planes_product(spec, mask), expected)
+        assert torch.equal(complex_planes_product(mask, spec), expected)
+
 
 class TestShimInstallation:
     def test_cpu_installs_nothing(self):
@@ -299,6 +307,25 @@ class TestComplexReshape:
 
         spec = torch.view_as_complex(torch.randn(12, 2))
         assert torch.equal(complex_reshape(spec, 12), spec.reshape(12))
+
+    def test_view_preserves_storage_and_rejects_incompatible_strides(self):
+        from pymss_core.vendor_shims import complex_reshape
+
+        spec = torch.randn(2, 3, dtype=torch.complex64).T
+        view = complex_reshape(spec, (3, 2), view_only=True)
+        assert view.data_ptr() == spec.data_ptr()
+        assert view.stride() == spec.stride()
+        with pytest.raises(RuntimeError):
+            complex_reshape(spec, -1, view_only=True)
+        assert torch.equal(complex_reshape(spec, (-1,)), spec.reshape(-1))
+
+    def test_view_inherits_the_sliced_stride_for_a_trailing_singleton(self):
+        from pymss_core.vendor_shims import complex_reshape
+
+        spec = torch.randn(4, 6, dtype=torch.complex64)[:, ::2]
+        view = complex_reshape(spec, 12, 1, view_only=True)
+        assert view.stride() == spec.view(12, 1).stride()
+        assert view.data_ptr() == spec.data_ptr()
 
     def test_installation_is_idempotent(self):
         from pymss_core.vendor_shims import install_complex_reshape_shim, reset_shims

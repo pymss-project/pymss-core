@@ -70,12 +70,8 @@ def complex_planes_product(a, b) -> torch.Tensor:
         return torch.view_as_complex(torch.stack((real, imag), dim=-1).contiguous())
     complex_operand, real_operand = (a, b) if a.is_complex() else (b, a)
     planes = torch.view_as_real(complex_operand)
-    operand = real_operand
-    for _ in range(planes.dim()):
-        if operand.dim() >= planes.dim():
-            break
-        operand = operand.unsqueeze(-1)
-    return torch.view_as_complex((operand * planes).contiguous())
+    # Reserve just the real/imaginary axis and let the original axes broadcast.
+    return torch.view_as_complex((real_operand.unsqueeze(-1) * planes).contiguous())
 
 
 def _needs_plane_product(a, b) -> bool:
@@ -140,10 +136,10 @@ def install_complex_mul_shim() -> bool:
             except RuntimeError:
                 return original_rmul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
-    def mul_fn(a, b, *args, **kwargs):
-        if not args and not kwargs and (_on_device(a) or _on_device(b)) and _needs_plane_product(a, b):
-            return complex_planes_product(a, b)
-        return torch_mul(a, b, *args, **kwargs)
+    def mul_fn(input, other, *args, **kwargs):
+        if not args and not kwargs and (_on_device(input) or _on_device(other)) and _needs_plane_product(input, other):
+            return complex_planes_product(input, other)
+        return torch_mul(input, other, *args, **kwargs)
 
     _patch(torch.Tensor, '__mul__', mul)
     _patch(torch.Tensor, '__rmul__', rmul)
@@ -319,7 +315,7 @@ def scatter_add_equivalent(src: torch.Tensor, index: torch.Tensor, dim: int, siz
     return out.movedim(-2, dim)
 
 
-def complex_reshape(x: torch.Tensor, *shape) -> torch.Tensor:
+def complex_reshape(x: torch.Tensor, *shape, view_only: bool = False) -> torch.Tensor:
     """Reshape a complex tensor through its real planes.
 
     BIREN fails on ``complex.reshape`` when the reshape needs a copy:
@@ -333,11 +329,20 @@ def complex_reshape(x: torch.Tensor, *shape) -> torch.Tensor:
     Args:
         x: Complex tensor.
         *shape: Target shape, without the trailing plane dimension.
+        view_only: Require shared storage and reject incompatible strides.
 
     Returns:
         The reshaped complex tensor.
     """
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = shape[0]
     planes = torch.view_as_real(x)
+    if view_only:
+        if x.is_contiguous():
+            return torch.view_as_complex(planes.view(*shape, 2))
+        # A trailing singleton must inherit the slice stride, not the plane stride.
+        viewed = planes.movedim(-1, 0).view(2, *shape).movedim(0, -1)
+        return torch.view_as_complex(viewed)
     return torch.view_as_complex(planes.reshape(*shape, 2).contiguous())
 
 
@@ -349,24 +354,22 @@ def install_complex_reshape_shim() -> bool:
     """
     if "complex_reshape" in _installed:
         return False
-    original_reshape = torch.Tensor.reshape
-    original_view = torch.Tensor.view
 
-    def _on_device(tensor) -> bool:
-        return tensor.device.type not in ("cpu", "meta")
+    def wrap_shape(original, keyword):
+        view_only = keyword == "size"
 
-    def reshape(self, *shape):
-        if self.is_complex() and self.dtype == torch.complex64 and _on_device(self):
-            return complex_reshape(self, *shape)
-        return original_reshape(self, *shape)
+        def wrapper(self, *args, **kwargs):
+            if self.dtype == torch.complex64 and self.device.type not in ("cpu", "meta"):
+                # Only reshape dimensions. view(dtype) reinterprets the storage.
+                if args and not kwargs and not isinstance(args[0], torch.dtype):
+                    return complex_reshape(self, *args, view_only=view_only)
+                if not args and len(kwargs) == 1 and isinstance(kwargs.get(keyword), (tuple, list)):
+                    return complex_reshape(self, kwargs[keyword], view_only=view_only)
+            return original(self, *args, **kwargs)
+        return wrapper
 
-    def view(self, *shape):
-        if self.is_complex() and self.dtype == torch.complex64 and _on_device(self):
-            return complex_reshape(self, *shape)
-        return original_view(self, *shape)
-
-    _patch(torch.Tensor, 'reshape', reshape)
-    _patch(torch.Tensor, 'view', view)
+    _patch(torch.Tensor, 'reshape', wrap_shape(torch.Tensor.reshape, "shape"))
+    _patch(torch.Tensor, 'view', wrap_shape(torch.Tensor.view, "size"))
     _installed.add("complex_reshape")
     return True
 
