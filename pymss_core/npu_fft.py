@@ -557,6 +557,14 @@ def numpy_complex_to_device(spec: "np.ndarray", device) -> torch.Tensor:
     return torch.view_as_complex(torch.from_numpy(np.ascontiguousarray(planes)).to(device).contiguous())
 
 
+def _planes_to_numpy(planes: torch.Tensor) -> "np.ndarray":
+    planes = planes.detach().contiguous().cpu()
+    # NumPy has no complex32. Widen only the host copy.
+    if planes.dtype == torch.float16:
+        planes = planes.float()
+    return torch.view_as_complex(planes).numpy()
+
+
 def complex_to_numpy_cpu(spec: torch.Tensor) -> "np.ndarray":
     """Copy a complex tensor to the host through its real planes.
 
@@ -575,8 +583,7 @@ def complex_to_numpy_cpu(spec: torch.Tensor) -> "np.ndarray":
     """
     if not spec.is_complex():
         return spec.detach().cpu().numpy()
-    planes = torch.view_as_real(spec.detach()).contiguous().cpu()
-    return torch.view_as_complex(planes).numpy()
+    return _planes_to_numpy(torch.view_as_real(spec.resolve_conj()))
 
 
 def masked_spectrum(
@@ -595,7 +602,7 @@ def masked_spectrum(
     path.
 
     Args:
-        mask: Real mask, broadcastable against the spectrum's leading dims.
+        mask: Real mask, broadcastable against the complex spectrum.
         spec: Real or complex spectrum.
 
     Returns:
@@ -604,15 +611,21 @@ def masked_spectrum(
     if not spec.is_complex():
         product = mask * spec
         return complex_to_numpy_cpu(product) if to_cpu else product
-    planes = torch.view_as_real(spec)  # (..., 2)
-    for _ in range(planes.dim()):
-        if mask.dim() >= planes.dim():
-            break
-        mask = mask.unsqueeze(-1)
-    product = (mask * planes).contiguous()
+    if not spec.ndim:
+        # Expanding a CPU scalar into a vector would make it a cross-device
+        # operand. Keep both components scalar until after multiplication.
+        if mask.dtype == torch.bfloat16:
+            mask = mask.float()
+        product = torch.stack((mask * spec.real, mask * spec.imag), dim=-1)
+    else:
+        planes = torch.view_as_real(spec.resolve_conj())  # (..., 2)
+        # Only the real/imaginary axis is new. A scalar mask stays scalar.
+        if mask.ndim:
+            mask = mask.unsqueeze(-1)
+        product = (mask * planes).contiguous()
     if to_cpu:
         # Never copy a complex tensor off the device (see complex_to_numpy_cpu).
-        return torch.view_as_complex(product.cpu()).numpy()
+        return _planes_to_numpy(product)
     return torch.view_as_complex(product)
 
 

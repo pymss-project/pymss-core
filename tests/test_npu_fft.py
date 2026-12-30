@@ -88,6 +88,21 @@ def test_demucs_npu_hann_is_created_on_cpu(monkeypatch):
 class TestMaskedSpectrum:
     """BIREN has no complex64 * float32 pointwise kernel."""
 
+    @pytest.mark.parametrize("dtype", [torch.float64, torch.bfloat16])
+    def test_complex_scalar_preserves_type_promotion(self, dtype):
+        scalar = torch.tensor(1.25 + 2.1j)
+        mask = torch.tensor(0.75, dtype=dtype)
+        for factor in (mask, mask.expand(3)):
+            torch.testing.assert_close(masked_spectrum(factor, scalar), factor * scalar)
+
+    @pytest.mark.parametrize("to_cpu", [False, True])
+    def test_lower_rank_mask_scales_frequency_bins(self, to_cpu):
+        mask = torch.tensor([2., 3.])
+        spec = torch.tensor([[1+2j, 2+3j], [4+5j, 6+7j]])
+        expected = mask * spec
+        actual = masked_spectrum(mask, spec, to_cpu=to_cpu)
+        torch.testing.assert_close(torch.as_tensor(actual), expected)
+
     def test_complex_input_matches_reference_product(self):
         torch.manual_seed(0)
         mask = torch.rand(2, 5, 7)
@@ -115,11 +130,24 @@ class TestMaskedSpectrum:
 class TestComplexHostCopy:
     """BIREN raises 'ErrorCode: 101, invalid device' for complex device->host copies."""
 
-    def test_complex_to_numpy_cpu_round_trips_values(self):
+    def test_half_mask_with_complex_scalar_converts_only_on_host(self):
+        mask = torch.tensor([0.25, 3.0], dtype=torch.float16)
+        spec = torch.tensor(1.25 + 2.5j)
+        result = masked_spectrum(mask, spec)
+        assert result.dtype == torch.complex32
+        expected = np.array([0.3125 + 0.625j, 3.75 + 7.5j], dtype=np.complex64)
+        for actual in (complex_to_numpy_cpu(result), masked_spectrum(mask, spec, to_cpu=True)):
+            assert actual.dtype == np.complex64
+            np.testing.assert_array_equal(actual, expected)
+
+    @pytest.mark.parametrize("conjugate", [False, True])
+    def test_complex_to_numpy_cpu_round_trips_values(self, conjugate):
         spec = torch.randn(2, 5, 7, dtype=torch.complex64)
+        if conjugate:
+            spec = spec.conj()
         got = complex_to_numpy_cpu(spec)
         assert got.dtype == np.complex64
-        assert (got == spec.numpy()).all()
+        assert (got == spec.resolve_conj().numpy()).all()
 
     def test_masked_spectrum_to_cpu_matches_reference(self):
         torch.manual_seed(3)

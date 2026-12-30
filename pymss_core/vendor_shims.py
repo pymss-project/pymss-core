@@ -69,7 +69,7 @@ def complex_planes_product(a, b) -> torch.Tensor:
     if _is_number(b):
         # Scalar operands hit the same missing kernel (``spec * (1/n)**0.5`` in
         # every normalized STFT), so they are folded into the real planes.
-        planes = torch.view_as_real(a)
+        planes = torch.view_as_real(a.resolve_conj())
         if isinstance(b, complex):
             real = planes[..., 0] * b.real - planes[..., 1] * b.imag
             imag = planes[..., 0] * b.imag + planes[..., 1] * b.real
@@ -84,19 +84,16 @@ def complex_planes_product(a, b) -> torch.Tensor:
         imag = ar * bi + ai * br
         return torch.view_as_complex(torch.stack((real, imag), dim=-1).contiguous())
     complex_operand, real_operand = (a, b) if a.is_complex() else (b, a)
-    planes = torch.view_as_real(complex_operand)
-    # Reserve just the real/imaginary axis and let the original axes broadcast.
-    return torch.view_as_complex((real_operand.unsqueeze(-1) * planes).contiguous())
+    from pymss_core.npu_fft import masked_spectrum
+
+    return masked_spectrum(real_operand, complex_operand)
 
 
 def _needs_plane_product(a, b) -> bool:
     """Return ``True`` when ``a * b`` needs the real-plane kernel."""
-    if _is_number(a) and _is_number(b):
-        return False
-    if _is_number(a):
-        # (scalar, tensor) -- normalise to (tensor, scalar)
+    if isinstance(b, torch.Tensor) and b.dtype == torch.complex64:
         a, b = b, a
-    if not isinstance(a, torch.Tensor) or not a.is_complex() or a.dtype != torch.complex64:
+    if not isinstance(a, torch.Tensor) or a.dtype != torch.complex64:
         return False
     if _is_number(b):
         return True
@@ -120,11 +117,10 @@ def install_complex_mul_shim() -> bool:
     torch_mul = torch.mul
 
     def _on_device(operand) -> bool:
-        device = getattr(operand, "device", None)
-        return device is not None and device.type not in ("cpu", "meta")
+        return isinstance(operand, torch.Tensor) and operand.device.type not in ("cpu", "meta")
 
     def mul(self, other):
-        if _on_device(self) and _needs_plane_product(self, other):
+        if (_on_device(self) or _on_device(other)) and _needs_plane_product(self, other):
             return complex_planes_product(self, other)
         try:
             return original_mul(self, other)
@@ -139,7 +135,7 @@ def install_complex_mul_shim() -> bool:
                 return original_mul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
     def rmul(self, other):
-        if _on_device(self) and _needs_plane_product(other, self):
+        if (_on_device(self) or _on_device(other)) and _needs_plane_product(other, self):
             return complex_planes_product(other, self)
         try:
             return original_rmul(self, other)
@@ -151,9 +147,35 @@ def install_complex_mul_shim() -> bool:
             except RuntimeError:
                 return original_rmul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
+    def mul_shared(input, other, out):
+        # Shared storage includes disjoint slices. Use the real kernel's
+        # overlap check when multiplying complex values by a real factor.
+        z, factor = input, other
+        if not isinstance(z, torch.Tensor) or not z.is_complex():
+            z, factor = factor, z
+        if isinstance(factor, complex) or (isinstance(factor, torch.Tensor) and factor.is_complex()):
+            return torch_mul(input, other, out=out)
+        if not z.ndim or z.is_conj() or not out.is_complex() or out.is_conj():
+            return torch_mul(input, other, out=out)
+        # Resizing a real view would not resize the caller's complex output.
+        if out.shape != torch.broadcast_shapes(z.shape, getattr(factor, "shape", ())):
+            raise RuntimeError("Incompatible output shape for complex multiplication")
+        if isinstance(factor, torch.Tensor) and factor.ndim:
+            factor = factor.unsqueeze(-1)
+        torch_mul(torch.view_as_real(z), factor, out=torch.view_as_real(out))
+        return out
+
     def mul_fn(input, other, *args, **kwargs):
-        if not args and not kwargs and (_on_device(input) or _on_device(other)) and _needs_plane_product(input, other):
-            return complex_planes_product(input, other)
+        if (not args and (not kwargs or kwargs.keys() == {"out"})
+                and (_on_device(input) or _on_device(other)) and _needs_plane_product(input, other)):
+            out = kwargs.get("out")
+            if out is not None and any(
+                isinstance(x, torch.Tensor) and x is not out and torch._C._overlaps(x, out)
+                for x in (input, other)
+            ):
+                return mul_shared(input, other, out)
+            result = complex_planes_product(input, other)
+            return result if out is None else _write_out(result, out, result.device, allow_cast=True)
         return torch_mul(input, other, *args, **kwargs)
 
     _patch(torch.Tensor, '__mul__', mul)
@@ -351,9 +373,12 @@ def complex_reshape(x: torch.Tensor, *shape, view_only: bool = False) -> torch.T
     """
     if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
         shape = shape[0]
+    if x.is_conj():
+        # Toggle the lazy conjugate bit around the view without copying its storage.
+        return complex_reshape(x.conj(), *shape, view_only=view_only).conj()
     planes = torch.view_as_real(x)
     if view_only:
-        if x.is_contiguous():
+        if not x.ndim or not x.numel() or (x.is_contiguous() and x.stride(-1) == 1):
             return torch.view_as_complex(planes.view(*shape, 2))
         # A trailing singleton must inherit the slice stride, not the plane stride.
         viewed = planes.movedim(-1, 0).view(2, *shape).movedim(0, -1)

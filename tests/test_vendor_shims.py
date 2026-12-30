@@ -46,6 +46,13 @@ class TestComplexPlanesProduct:
         assert torch.equal(complex_planes_product(spec, mask), expected)
         assert torch.equal(complex_planes_product(mask, spec), expected)
 
+    @pytest.mark.parametrize("scalar", [torch.tensor(0.5), torch.tensor(0.5, dtype=torch.float64)])
+    def test_scalar_tensor_and_conjugate_keep_native_promotion(self, scalar):
+        spec = torch.randn(2, 3, dtype=torch.complex64)
+        torch.testing.assert_close(complex_planes_product(spec, scalar), spec * scalar)
+        torch.testing.assert_close(complex_planes_product(scalar, spec.conj()), scalar * spec.conj())
+        torch.testing.assert_close(complex_planes_product(spec.conj(), 2.0), spec.conj() * 2.0)
+
 
 class TestShimInstallation:
     def test_cpu_installs_nothing(self):
@@ -272,6 +279,14 @@ class TestScatterAddEquivalent:
 
 
 class TestPlaneProductPredicate:
+    def test_mixed_operands_use_planes_in_either_order(self):
+        from pymss_core.vendor_shims import _needs_plane_product
+
+        mask = torch.randn(3)
+        spec = torch.randn(2, 3, dtype=torch.complex64)
+        assert _needs_plane_product(spec, mask)
+        assert _needs_plane_product(mask, spec)
+
     def test_scalar_on_either_side_requests_the_plane_kernel(self):
         from pymss_core.vendor_shims import _needs_plane_product
 
@@ -295,6 +310,27 @@ class TestPlaneProductPredicate:
 
 
 class TestComplexReshape:
+    def test_conjugate_view_shares_storage_and_tracks_writes(self):
+        from pymss_core.vendor_shims import complex_reshape
+
+        spec = torch.randn(2, 3, dtype=torch.complex64)
+        view = complex_reshape(spec.conj(), (3, 2), view_only=True)
+        assert view.data_ptr() == spec.data_ptr()
+        assert view.is_conj()
+        view[0, 1] = 3 + 4j
+        assert spec[0, 1] == 3 - 4j
+        transposed = spec.T.conj()
+        torch.testing.assert_close(complex_reshape(transposed, -1), transposed.reshape(-1))
+
+    @pytest.mark.parametrize("shape", [(1,), (1, 1), (-1,)])
+    def test_single_element_slice_preserves_stride(self, shape):
+        from pymss_core.vendor_shims import complex_reshape
+
+        spec = torch.randn(2, 3, dtype=torch.complex64)[0, :1:2]
+        view = complex_reshape(spec, shape, view_only=True)
+        assert view.stride() == spec.view(shape).stride()
+        assert view.data_ptr() == spec.data_ptr()
+
     def test_matches_native_reshape(self):
         from pymss_core.vendor_shims import complex_reshape
 

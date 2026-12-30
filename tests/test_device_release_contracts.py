@@ -195,6 +195,8 @@ def test_supa_matmul_fallback_rejects_incompatible_output(supa_matmul):
 
 @pytest.mark.parametrize("device_type", ["supa", "xla"])
 def test_complex_shims_preserve_cpu_mul_keywords_and_out(device_type):
+    import numpy as np
+
     x = torch.arange(4, dtype=torch.float32)
     expected = x * 2
     out = torch.empty_like(x)
@@ -202,6 +204,7 @@ def test_complex_shims_preserve_cpu_mul_keywords_and_out(device_type):
     assert torch.equal(torch.mul(input=x, other=2), expected)
     assert torch.mul(x, other=2, out=out) is out
     assert torch.equal(out, expected)
+    assert torch.equal(x * np.float32(2), expected)
 
 
 @pytest.mark.parametrize("device_type", ["supa", "xla"])
@@ -238,6 +241,81 @@ def test_complex_device_shape_keywords_and_dtype_views():
     assert expected.T.view(size=(3, 2)).data_ptr() == expected.data_ptr()
     with pytest.raises(RuntimeError):
         expected.T.view(size=(-1,))
+
+
+def test_complex_device_mul_both_orders_and_out(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    z = torch.randn(2, 3, dtype=torch.complex64, device="cuda").conj()
+    mask = torch.tensor([2., 3., 4.], device="cuda")
+    expected = mask * z
+    view = z.view(3, 2)
+    calls = []
+    product = shims.complex_planes_product
+
+    def record(a, b):
+        calls.append(True)
+        return product(a, b)
+
+    monkeypatch.setattr(shims, "complex_planes_product", record)
+    shims.install_complex_reshape_shim()
+    shims.install_complex_mul_shim()
+    assert torch.equal(z.view(size=(3, 2)), view)
+    assert z.view(3, 2).data_ptr() == view.data_ptr()
+    torch.testing.assert_close(mask * z, expected)
+    torch.testing.assert_close(z * mask, expected)
+    torch.testing.assert_close(torch.mul(input=mask, other=z, out=None), expected)
+    out = torch.empty_like(expected)
+    assert torch.mul(input=z, other=mask, out=out) is out
+    torch.testing.assert_close(out, expected)
+    assert len(calls) == 4
+    torch.testing.assert_close(z * torch.tensor(0.5), z / 2)
+    torch.testing.assert_close(torch.tensor(0.5) * z, z / 2)
+    with pytest.raises(RuntimeError):
+        torch.mul(z, mask, out=out.real)
+
+
+def test_complex_scalar_cpu_and_device_promotion():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    z = torch.tensor(1.25 + 2.1j)
+    mask = torch.tensor([2., 3.], device="cuda")
+    scale = torch.tensor(0.25, dtype=torch.float64)
+    pairs = [(z, mask), (mask, z), (z.cuda(), scale), (z, scale.cuda()), (z, mask.half())]
+    expected = [a * b for a, b in pairs]
+    shims.install_complex_mul_shim()
+    for (a, b), result in zip(pairs, expected):
+        torch.testing.assert_close(a * b, result)
+
+
+def test_complex_mul_out_respects_native_storage_overlap_rules(monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    z = torch.randn(4, dtype=torch.complex64, device="cuda")
+    before = z.clone()
+    source = z[:2]
+    expected = source * 2
+    native = torch.mul
+
+    def real_mul(input, other, **kwargs):
+        if input.is_complex():
+            pytest.fail("unexpected call to the missing complex kernel")
+        return native(input, other, **kwargs)
+
+    monkeypatch.setattr(torch, "mul", real_mul)
+    shims.install_complex_mul_shim()
+    with pytest.raises(RuntimeError):
+        torch.mul(source, 2, out=z[1:3])
+    assert torch.equal(z, before)
+    torch.mul(source, 2, out=z[2:])
+    assert torch.equal(z[2:], expected)
+    assert torch.mul(source, 2, out=source) is source
+    assert torch.equal(source, expected)
+    torch.mul(z[:2], torch.full((2,), 2., device="cuda"), out=z[:2])
+    assert torch.equal(source, expected * 2)
+    expected_odd = z[::2] * 3
+    torch.mul(z[::2], 3, out=z[1::2])
+    assert torch.equal(z[1::2], expected_odd)
 
 
 @pytest.mark.parametrize("return_complex", [False, True])
