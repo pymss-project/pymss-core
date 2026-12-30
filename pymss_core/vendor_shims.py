@@ -1362,6 +1362,9 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
         kind = getattr(getattr(tensor, "device", None), "type", None)
         return kind not in (None, "cpu", "meta") and (None in _fft_dtype_devices or kind in _fft_dtype_devices)
 
+    def promote_complex(tensor):
+        return torch.view_as_complex(torch.view_as_real(tensor.resolve_conj()).float())
+
     wrapped = {}
     for name in ("rfft", "irfft", "fft", "ifft", "hfft", "ihfft"):
         original = getattr(torch.fft, name, None)
@@ -1376,7 +1379,7 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
                         out = orig(input.float(), *args, **kwargs)
                         return out.to(input.dtype) if out.is_floating_point() else out
                     if input.is_complex() and input.dtype == torch.complex32:
-                        promoted = torch.view_as_complex(torch.view_as_real(input).float())
+                        promoted = promote_complex(input)
                         out = orig(promoted, *args, **kwargs)
                         return out.half() if out.is_floating_point() else out
                 return orig(input, *args, **kwargs)
@@ -1391,24 +1394,35 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
     original_stft = torch.stft
     original_istft = torch.istft
 
-    def _promote(tensor):
-        """Return the operand and any real input dtype to restore."""
+    def _promote(tensor, args, kwargs):
+        """Keep the transform and its window in the same working precision."""
         if not applies(tensor):
-            return tensor, None
+            return tensor, args
         if tensor.dtype in (torch.float16, torch.bfloat16):
-            return tensor.float(), tensor.dtype
-        if tensor.is_complex() and tensor.dtype == torch.complex32:
-            return torch.view_as_complex(torch.view_as_real(tensor).float()), None
-        return tensor, None
+            tensor = tensor.float()
+        elif tensor.dtype == torch.complex32:
+            tensor = promote_complex(tensor)
+        # STFT already returns complex64 after promotion. Its inverse can still
+        # receive the same low-precision window for overlap-add.
+        if tensor.dtype in (torch.float32, torch.complex64):
+            window = args[3] if len(args) > 3 else kwargs.get("window")
+            if window is not None and window.dtype in (torch.float16, torch.bfloat16):
+                if len(args) > 3:
+                    args = (*args[:3], window.float(), *args[4:])
+                else:
+                    kwargs["window"] = window.float()
+        return tensor, args
 
     def stft(input, *args, **kwargs):
-        promoted, _ = _promote(input)
+        promoted, args = _promote(input, args, kwargs)
         return original_stft(promoted, *args, **kwargs)
 
     def istft(input, *args, **kwargs):
-        promoted, real_dtype = _promote(input)
+        promoted, args = _promote(input, args, kwargs)
         out = original_istft(promoted, *args, **kwargs)
-        return out.to(real_dtype) if real_dtype is not None and out.is_floating_point() else out
+        if promoted is not input and input.dtype in (torch.float16, torch.bfloat16) and out.is_floating_point():
+            return out.to(input.dtype)
+        return out
 
     stft._vendor_shim = True
     stft._pymss_original = original_stft

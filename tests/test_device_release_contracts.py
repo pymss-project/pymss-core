@@ -241,20 +241,57 @@ def test_complex_device_shape_keywords_and_dtype_views():
 
 
 @pytest.mark.parametrize("return_complex", [False, True])
-def test_fft_dtype_istft_preserves_promoted_result(monkeypatch, return_complex):
+@pytest.mark.parametrize("window_arg", ["float", "half", "bfloat16", "positional"])
+def test_fft_dtype_istft_preserves_promoted_result(monkeypatch, return_complex, window_arg):
     # Simulate a vendor operand while running the transform on real CPU tensors.
     window = torch.hann_window(16)
     signal = torch.linspace(-0.8, 0.8, 64)
     options = dict(n_fft=16, hop_length=4, window=window, onesided=False)
     spectrum = torch.stft(signal, **options, return_complex=True)
     planes = torch.view_as_real(spectrum).half()
-    expected = torch.istft(torch.view_as_complex(planes.float()), **options, return_complex=return_complex)
+    if window_arg == "bfloat16":
+        window = window.bfloat16()
+    elif window_arg != "float":
+        window = window.half()
+    expected = torch.istft(torch.view_as_complex(planes.float()), 16, 4, window=window.float(),
+                           onesided=False, return_complex=return_complex)
     operand = SimpleNamespace(device=torch.device("cuda:1"), dtype=torch.complex32, is_complex=lambda: True)
+    operand.resolve_conj = lambda: operand
     view_as_real = torch.view_as_real
     monkeypatch.setattr(torch, "view_as_real", lambda x: planes if x is operand else view_as_real(x))
     shims.install_fft_dtype_shim("cuda")
-    actual = torch.istft(input=operand, **options, return_complex=return_complex)
+    if window_arg == "positional":
+        actual = torch.istft(operand, 16, 4, None, window, onesided=False, return_complex=return_complex)
+    else:
+        actual = torch.istft(input=operand, n_fft=16, hop_length=4, window=window,
+                             onesided=False, return_complex=return_complex)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fft_dtype_round_trip_promotes_low_precision_window(dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    signal = torch.linspace(-0.8, 0.8, 256, device="cuda").to(dtype)
+    window = torch.hann_window(32, device="cuda").to(dtype)
+    ref = torch.stft(signal.float(), 32, 8, window=window.float(), return_complex=True)
+    expected = torch.istft(ref, 32, 8, window=window.float())
+    shims.install_fft_dtype_shim("cuda")
+    spectrum = torch.stft(signal, 32, 8, None, window, return_complex=True)
+    actual = torch.istft(spectrum, 32, 8, window=window)
+    torch.testing.assert_close(spectrum, ref)
+    torch.testing.assert_close(actual, expected)
+
+
+def test_fft_dtype_promotes_conjugated_spectrum():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    window = torch.hann_window(16, device="cuda")
+    planes = torch.randn(9, 12, 2, device="cuda", dtype=torch.float16)
+    spec = torch.view_as_complex(planes).conj()
+    expected = torch.istft(torch.view_as_complex(planes.float()).conj(), 16, 4, window=window)
+    shims.install_fft_dtype_shim("cuda")
+    torch.testing.assert_close(torch.istft(spec, 16, 4, window=window), expected)
 
 
 def test_scnet_amp_with_fft_dtype_returns_real_waveforms(monkeypatch):
