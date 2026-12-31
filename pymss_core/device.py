@@ -357,7 +357,7 @@ _PROFILES: dict[str, DeviceProfile] = {
 #: keyword ending in a digit is a model number and must not run on into a longer
 #: one: Enflame's ``t20`` is not NVIDIA's Quadro T2000.
 _VENDOR_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (HYGON, ("hygon", "dtk", "dcu", "k100", "z100", "bw1000", "shuxian")),
+    (HYGON, ("hygon", "dtk", "dcu", "k100", "k500", "z100", "bw", "bw1000", "shuxian")),
     (ILUVATAR, ("iluvatar", "corex", "bi-v", "mr-v", "bi150", "bi-v150")),
     (METAX, ("metax", "maca", "mxc", "c500", "n260", "xiyun")),
     (ENFLAME, ("enflame", "gcu", "s60", "t20", "cloudblazer")),
@@ -420,6 +420,8 @@ def _cuda_device_name() -> str:
 
 
 def _matches_keyword(name: str, keyword: str) -> bool:
+    if keyword == "bw":
+        return re.search(r"\bbw\b", name) is not None
     if keyword[-1].isdigit():
         return re.search(re.escape(keyword) + r"(?!\d)", name) is not None
     return keyword in name
