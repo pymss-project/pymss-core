@@ -29,6 +29,13 @@ Apple Silicon 上可选安装 MLX backend：
 pip install "pymss-core[mlx]"
 ```
 
+## 设备选择
+
+`pymss_core.device.prepare_device_alias()` 将设备别名解析为 `cuda` 时，
+会保留调用方当前选中的 GPU。此规则也适用于使用 CUDA 接口的厂商运行环境。
+如需切换当前 GPU，可显式调用 `torch.cuda.set_device(index)`。
+SUPA、MUSA 等私有后端使用 `PYMSS_DEVICE_INDEX` 指定初始设备，默认值为 `0`。
+
 ## 昇腾 NPU
 
 请按 [Ascend 兼容性矩阵](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md)

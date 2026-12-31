@@ -41,6 +41,21 @@ def _is_number(value) -> bool:
     return isinstance(value, (int, float, complex)) and not isinstance(value, bool)
 
 
+def _write_out(result, out, device, *, allow_cast=False):
+    """Write a fallback result without implicit broadcasting or detaching gradients."""
+    if torch.is_grad_enabled() and (result.requires_grad or out.requires_grad):
+        raise RuntimeError("out= does not support automatic differentiation")
+    if out.device != device:
+        raise RuntimeError(f"Expected out on {device}, got {out.device}")
+    if out.dtype != result.dtype and not (allow_cast and torch.can_cast(result.dtype, out.dtype)):
+        raise RuntimeError(f"Cannot write {result.dtype} result to {out.dtype} output")
+    if out.shape != result.shape:
+        if out.numel():
+            raise RuntimeError(f"Expected output shape {result.shape}, got {out.shape}")
+        out.resize_(result.shape)
+    return out.copy_(result)
+
+
 def complex_planes_product(a, b) -> torch.Tensor:
     """Multiply with at least one complex operand using only real kernels.
 
@@ -54,7 +69,7 @@ def complex_planes_product(a, b) -> torch.Tensor:
     if _is_number(b):
         # Scalar operands hit the same missing kernel (``spec * (1/n)**0.5`` in
         # every normalized STFT), so they are folded into the real planes.
-        planes = torch.view_as_real(a)
+        planes = torch.view_as_real(a.resolve_conj())
         if isinstance(b, complex):
             real = planes[..., 0] * b.real - planes[..., 1] * b.imag
             imag = planes[..., 0] * b.imag + planes[..., 1] * b.real
@@ -69,23 +84,16 @@ def complex_planes_product(a, b) -> torch.Tensor:
         imag = ar * bi + ai * br
         return torch.view_as_complex(torch.stack((real, imag), dim=-1).contiguous())
     complex_operand, real_operand = (a, b) if a.is_complex() else (b, a)
-    planes = torch.view_as_real(complex_operand)
-    operand = real_operand
-    for _ in range(planes.dim()):
-        if operand.dim() >= planes.dim():
-            break
-        operand = operand.unsqueeze(-1)
-    return torch.view_as_complex((operand * planes).contiguous())
+    from pymss_core.npu_fft import masked_spectrum
+
+    return masked_spectrum(real_operand, complex_operand)
 
 
 def _needs_plane_product(a, b) -> bool:
     """Return ``True`` when ``a * b`` needs the real-plane kernel."""
-    if _is_number(a) and _is_number(b):
-        return False
-    if _is_number(a):
-        # (scalar, tensor) -- normalise to (tensor, scalar)
+    if isinstance(b, torch.Tensor) and b.dtype == torch.complex64:
         a, b = b, a
-    if not isinstance(a, torch.Tensor) or not a.is_complex() or a.dtype != torch.complex64:
+    if not isinstance(a, torch.Tensor) or a.dtype != torch.complex64:
         return False
     if _is_number(b):
         return True
@@ -109,11 +117,10 @@ def install_complex_mul_shim() -> bool:
     torch_mul = torch.mul
 
     def _on_device(operand) -> bool:
-        device = getattr(operand, "device", None)
-        return device is not None and device.type not in ("cpu", "meta")
+        return isinstance(operand, torch.Tensor) and operand.device.type not in ("cpu", "meta")
 
     def mul(self, other):
-        if _on_device(self) and _needs_plane_product(self, other):
+        if (_on_device(self) or _on_device(other)) and _needs_plane_product(self, other):
             return complex_planes_product(self, other)
         try:
             return original_mul(self, other)
@@ -128,7 +135,7 @@ def install_complex_mul_shim() -> bool:
                 return original_mul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
     def rmul(self, other):
-        if _on_device(self) and _needs_plane_product(other, self):
+        if (_on_device(self) or _on_device(other)) and _needs_plane_product(other, self):
             return complex_planes_product(other, self)
         try:
             return original_rmul(self, other)
@@ -140,10 +147,47 @@ def install_complex_mul_shim() -> bool:
             except RuntimeError:
                 return original_rmul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
-    def mul_fn(a, b, *args, **kwargs):
-        if not args and not kwargs and (_on_device(a) or _on_device(b)) and _needs_plane_product(a, b):
-            return complex_planes_product(a, b)
-        return torch_mul(a, b, *args, **kwargs)
+    _overlaps = getattr(torch._C, "_overlaps", None)
+
+    def mul_shared(input, other, out):
+        # Shared storage includes disjoint slices. Use the real kernel's
+        # overlap check when multiplying complex values by a real factor.
+        z, factor = input, other
+        if not isinstance(z, torch.Tensor) or not z.is_complex():
+            z, factor = factor, z
+        # Complex factors, 0-D complex operands, and conjugated views cannot
+        # alias a real-plane mul safely; compute through real planes and copy
+        # back so backends without complex kernels (e.g. SUPA) still work and
+        # do not drop lazy conjugate bits.
+        if (isinstance(factor, complex)
+                or (isinstance(factor, torch.Tensor) and factor.is_complex())
+                or not z.ndim or z.is_conj() or not out.is_complex() or out.is_conj()):
+            result = complex_planes_product(input, other)
+            return _write_out(result, out, result.device, allow_cast=True)
+        # Resizing a real view would not resize the caller's complex output.
+        if out.shape != torch.broadcast_shapes(z.shape, getattr(factor, "shape", ())):
+            raise RuntimeError("Incompatible output shape for complex multiplication")
+        # A real factor aliasing out.real/out.imag can be overwritten while
+        # writing the two-element plane axis (reproduced on CPU PyTorch).
+        if isinstance(factor, torch.Tensor) and _overlaps is not None and _overlaps(factor, out):
+            factor = factor.clone()
+        if isinstance(factor, torch.Tensor) and factor.ndim:
+            factor = factor.unsqueeze(-1)
+        torch_mul(torch.view_as_real(z), factor, out=torch.view_as_real(out))
+        return out
+
+    def mul_fn(input, other, *args, **kwargs):
+        if (not args and (not kwargs or kwargs.keys() == {"out"})
+                and (_on_device(input) or _on_device(other)) and _needs_plane_product(input, other)):
+            out = kwargs.get("out")
+            if out is not None and _overlaps is not None and any(
+                isinstance(x, torch.Tensor) and x is not out and _overlaps(x, out)
+                for x in (input, other)
+            ):
+                return mul_shared(input, other, out)
+            result = complex_planes_product(input, other)
+            return result if out is None else _write_out(result, out, result.device, allow_cast=True)
+        return torch_mul(input, other, *args, **kwargs)
 
     _patch(torch.Tensor, '__mul__', mul)
     _patch(torch.Tensor, '__rmul__', rmul)
@@ -319,7 +363,7 @@ def scatter_add_equivalent(src: torch.Tensor, index: torch.Tensor, dim: int, siz
     return out.movedim(-2, dim)
 
 
-def complex_reshape(x: torch.Tensor, *shape) -> torch.Tensor:
+def complex_reshape(x: torch.Tensor, *shape, view_only: bool = False) -> torch.Tensor:
     """Reshape a complex tensor through its real planes.
 
     BIREN fails on ``complex.reshape`` when the reshape needs a copy:
@@ -333,11 +377,23 @@ def complex_reshape(x: torch.Tensor, *shape) -> torch.Tensor:
     Args:
         x: Complex tensor.
         *shape: Target shape, without the trailing plane dimension.
+        view_only: Require shared storage and reject incompatible strides.
 
     Returns:
         The reshaped complex tensor.
     """
+    if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+        shape = shape[0]
+    if x.is_conj():
+        # Toggle the lazy conjugate bit around the view without copying its storage.
+        return complex_reshape(x.conj(), *shape, view_only=view_only).conj()
     planes = torch.view_as_real(x)
+    if view_only:
+        if not x.ndim or not x.numel() or (x.is_contiguous() and x.stride(-1) == 1):
+            return torch.view_as_complex(planes.view(*shape, 2))
+        # A trailing singleton must inherit the slice stride, not the plane stride.
+        viewed = planes.movedim(-1, 0).view(2, *shape).movedim(0, -1)
+        return torch.view_as_complex(viewed)
     return torch.view_as_complex(planes.reshape(*shape, 2).contiguous())
 
 
@@ -349,24 +405,22 @@ def install_complex_reshape_shim() -> bool:
     """
     if "complex_reshape" in _installed:
         return False
-    original_reshape = torch.Tensor.reshape
-    original_view = torch.Tensor.view
 
-    def _on_device(tensor) -> bool:
-        return tensor.device.type not in ("cpu", "meta")
+    def wrap_shape(original, keyword):
+        view_only = keyword == "size"
 
-    def reshape(self, *shape):
-        if self.is_complex() and self.dtype == torch.complex64 and _on_device(self):
-            return complex_reshape(self, *shape)
-        return original_reshape(self, *shape)
+        def wrapper(self, *args, **kwargs):
+            if self.dtype == torch.complex64 and self.device.type not in ("cpu", "meta"):
+                # Only reshape dimensions. view(dtype) reinterprets the storage.
+                if args and not kwargs and not isinstance(args[0], torch.dtype):
+                    return complex_reshape(self, *args, view_only=view_only)
+                if not args and len(kwargs) == 1 and isinstance(kwargs.get(keyword), (tuple, list)):
+                    return complex_reshape(self, kwargs[keyword], view_only=view_only)
+            return original(self, *args, **kwargs)
+        return wrapper
 
-    def view(self, *shape):
-        if self.is_complex() and self.dtype == torch.complex64 and _on_device(self):
-            return complex_reshape(self, *shape)
-        return original_view(self, *shape)
-
-    _patch(torch.Tensor, 'reshape', reshape)
-    _patch(torch.Tensor, 'view', view)
+    _patch(torch.Tensor, 'reshape', wrap_shape(torch.Tensor.reshape, "shape"))
+    _patch(torch.Tensor, 'view', wrap_shape(torch.Tensor.view, "size"))
     _installed.add("complex_reshape")
     return True
 
@@ -1333,8 +1387,8 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
 
     DTK/hipFFT rejects half-precision transforms outright ("hipFFT doesn't
     support transforms of type: Half", scnet/mdx23c on Z100L). The transform
-    itself is supported in fp32, so promote the operand, run the vendor FFT,
-    and cast real outputs back.
+    itself is supported in fp32, so promote the operand and run the vendor FFT.
+    ISTFT of a promoted complex spectrum keeps the transform's output dtype.
     """
     _fft_dtype_devices.add(device_type)
     if "fft_dtype" in _installed:
@@ -1343,6 +1397,9 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
     def applies(tensor):
         kind = getattr(getattr(tensor, "device", None), "type", None)
         return kind not in (None, "cpu", "meta") and (None in _fft_dtype_devices or kind in _fft_dtype_devices)
+
+    def promote_complex(tensor):
+        return torch.view_as_complex(torch.view_as_real(tensor.resolve_conj()).float())
 
     wrapped = {}
     for name in ("rfft", "irfft", "fft", "ifft", "hfft", "ihfft"):
@@ -1358,7 +1415,7 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
                         out = orig(input.float(), *args, **kwargs)
                         return out.to(input.dtype) if out.is_floating_point() else out
                     if input.is_complex() and input.dtype == torch.complex32:
-                        promoted = torch.view_as_complex(torch.view_as_real(input).float())
+                        promoted = promote_complex(input)
                         out = orig(promoted, *args, **kwargs)
                         return out.half() if out.is_floating_point() else out
                 return orig(input, *args, **kwargs)
@@ -1373,26 +1430,35 @@ def install_fft_dtype_shim(device_type: str | None = None) -> bool:
     original_stft = torch.stft
     original_istft = torch.istft
 
-    def _promote(tensor):
-        """Return an fp32/complex64 operand for half/complex32 inputs."""
+    def _promote(tensor, args, kwargs):
+        """Keep the transform and its window in the same working precision."""
+        if not applies(tensor):
+            return tensor, args
         if tensor.dtype in (torch.float16, torch.bfloat16):
-            return tensor.float(), tensor.dtype
-        if tensor.is_complex() and tensor.dtype == torch.complex32:
-            return torch.view_as_complex(torch.view_as_real(tensor).float()), torch.complex32
-        return tensor, None
+            tensor = tensor.float()
+        elif tensor.dtype == torch.complex32:
+            tensor = promote_complex(tensor)
+        # STFT already returns complex64 after promotion. Its inverse can still
+        # receive the same low-precision window for overlap-add.
+        if tensor.dtype in (torch.float32, torch.complex64):
+            window = args[3] if len(args) > 3 else kwargs.get("window")
+            if window is not None and window.dtype in (torch.float16, torch.bfloat16):
+                if len(args) > 3:
+                    args = (*args[:3], window.float(), *args[4:])
+                else:
+                    kwargs["window"] = window.float()
+        return tensor, args
 
     def stft(input, *args, **kwargs):
-        promoted, kind = _promote(input)
-        if kind is not None and applies(input):
-            return original_stft(promoted, *args, **kwargs)
-        return original_stft(input, *args, **kwargs)
+        promoted, args = _promote(input, args, kwargs)
+        return original_stft(promoted, *args, **kwargs)
 
     def istft(input, *args, **kwargs):
-        promoted, kind = _promote(input)
-        if kind is not None and applies(input):
-            out = original_istft(promoted, *args, **kwargs)
-            return out.to(input.dtype if kind is torch.complex32 else kind) if out.is_floating_point() else out
-        return original_istft(input, *args, **kwargs)
+        promoted, args = _promote(input, args, kwargs)
+        out = original_istft(promoted, *args, **kwargs)
+        if promoted is not input and input.dtype in (torch.float16, torch.bfloat16) and out.is_floating_point():
+            return out.to(input.dtype)
+        return out
 
     stft._vendor_shim = True
     stft._pymss_original = original_stft
@@ -1444,21 +1510,28 @@ def install_matmul_guard_shim() -> bool:
 
     original = torch.matmul
 
-    def matmul(a, b, *args, **kwargs):
+    def matmul(input, other, *args, **kwargs):
         try:
-            return original(a, b, *args, **kwargs)
+            return original(input, other, *args, **kwargs)
         except RuntimeError as error:
-            if getattr(a, "device", None) is None or a.device.type != "supa":
+            if getattr(input, "device", None) is None or input.device.type != "supa":
                 raise
             if "no valid backend" not in str(error) and "Sublas" not in str(error):
                 raise
-        if torch.is_complex(a) or torch.is_complex(b):
-            ar, ai = torch.real(a), torch.imag(a)
-            br, bi = torch.real(b), torch.imag(b)
+            if input.device != other.device or input.dtype != other.dtype:
+                raise
+        out = kwargs.get("out")
+        if torch.is_complex(input) or torch.is_complex(other):
+            ar, ai = torch.real(input), torch.imag(input)
+            br, bi = torch.real(other), torch.imag(other)
             real = original(ar, br) - original(ai, bi)
             imag = original(ar, bi) + original(ai, br)
-            return torch.complex(real, imag)
-        return original(a.cpu(), b.cpu()).to(a.device)
+            result = torch.complex(real, imag)
+        else:
+            result = original(input.cpu(), other.cpu())
+            if out is None:
+                return result.to(input.device)
+        return result if out is None else _write_out(result, out, input.device)
 
     matmul._vendor_shim = True
     matmul._pymss_original = original
@@ -1675,10 +1748,10 @@ def install_fold_shim() -> bool:
     import torch.nn.functional as F
 
     def _cpu_variant(original):
-        def wrapper(tensor, *args, **kwargs):
-            if getattr(tensor, "device", None) is not None and tensor.device.type == "supa":
-                return original(tensor.cpu(), *args, **kwargs).to(tensor.device)
-            return original(tensor, *args, **kwargs)
+        def wrapper(input, *args, **kwargs):
+            if getattr(input, "device", None) is not None and input.device.type == "supa":
+                return original(input.cpu(), *args, **kwargs).to(input.device)
+            return original(input, *args, **kwargs)
         wrapper._vendor_shim = True
         wrapper._pymss_original = original
         return wrapper
@@ -1734,10 +1807,10 @@ def install_complex_view_shim() -> bool:
         return False
     original = torch.view_as_complex
 
-    def view_as_complex(tensor):
-        if tensor.dtype == torch.bfloat16 and tensor.device.type == "supa":
-            return original(tensor.float())
-        return original(tensor)
+    def view_as_complex(input):
+        if input.dtype == torch.bfloat16 and input.device.type == "supa":
+            return original(input.float())
+        return original(input)
 
     view_as_complex._vendor_shim = True
     view_as_complex._pymss_original = original
@@ -1880,6 +1953,7 @@ def install_vendor_shims(
         conv1d: ``False`` when grouped conv1d must be split per group.
         complex_cat: ``True`` when complex ``torch.cat`` must go via the planes.
         fft: ``True`` when ``torch.fft.rfft``/``irfft`` must be replaced.
+        fft_dtype: ``True`` when half-precision FFT inputs need promotion to fp32.
         std: ``True`` when ``Tensor.std`` must be rebuilt from ``var``.
         cpu: ``True`` when a non-contiguous host copy must go via ``contiguous``.
         sdpa: ``True`` when fused attention must be expressed as matmuls.
@@ -1898,11 +1972,14 @@ def install_vendor_shims(
     """
     if device_type in ("cpu", "meta"):
         return []
-    wanted = ["complex_view", "linear_dtype", "embedding", "matmul_guard", "layer_norm", "layernorm_module", "conv_transpose1d"]
-    if not fold_exact:
-        # The exact variant below also replaces F.fold, so installing the SUPA
-        # CPU-roundtrip wrapper first would only stack two pass-throughs.
-        wanted.append("fold")
+    wanted = []
+    if device_type == "supa":
+        wanted.extend([
+            "complex_view", "linear_dtype", "embedding", "matmul_guard",
+            "layer_norm", "layernorm_module", "conv_transpose1d",
+        ])
+        if not fold_exact:
+            wanted.append("fold")
     if not complex_mul:
         wanted.append("complex_mul")
     if not complex_reshape:

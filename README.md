@@ -29,6 +29,14 @@ Optional MLX backend on Apple Silicon:
 pip install "pymss-core[mlx]"
 ```
 
+## Device selection
+
+When `pymss_core.device.prepare_device_alias()` resolves an alias to `cuda`,
+it preserves the caller's current GPU. This also applies to CUDA-compatible
+vendor runtimes. Use `torch.cuda.set_device(index)` to change the current GPU
+explicitly. Private backends such as SUPA and MUSA use `PYMSS_DEVICE_INDEX`
+for initial selection, defaulting to `0`.
+
 ## Ascend NPU
 
 Install matching PyTorch, `torch_npu`, CANN, firmware, and driver versions from the
