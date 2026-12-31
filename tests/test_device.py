@@ -237,6 +237,28 @@ def test_cuda_profiles_follow_current_and_explicit_indices(monkeypatch):
     assert probes == [1, 0]
 
 
+def test_cuda_profile_lazy_init_caches_under_resolved_index(monkeypatch):
+    _fake_cuda(monkeypatch, "", count=2)
+    names = ["NVIDIA RTX 3070", "MetaX C500"]
+    state = {"inited": False, "current": 0}
+    probes = []
+
+    def get_name(index=0):
+        probes.append(index)
+        state["inited"] = True
+        return names[index]
+
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_name", get_name)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: state["inited"])
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: state["current"])
+    first = device_profile("cuda")
+    second = device_profile("cuda")
+    assert first is second and first.vendor == NVIDIA
+    assert device_profile("cuda:0") is first
+    assert probes == [0]
+
+
 def test_biren_profile_matches_the_measured_birensupa_stack():
     """BIREN106M + torch-br 1.7.0.20700: no complex stft, no correct fused RNN."""
     profile = device_profile("supa")

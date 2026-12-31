@@ -417,7 +417,8 @@ def _device_key(device) -> tuple[str, int | None]:
 def _cuda_device_name(index: int | None = None) -> str:
     try:
         if torch.cuda.is_available() and torch.cuda.device_count() > 0:
-            return str(torch.cuda.get_device_name(index)).lower()
+            name = torch.cuda.get_device_name() if index is None else torch.cuda.get_device_name(index)
+            return str(name).lower()
     except Exception:  # a half-initialised vendor backend must not break detection
         return ""
     return ""
@@ -499,7 +500,10 @@ def device_profile(device=None) -> DeviceProfile:
     if cached is not None:
         return cached
     profile = _with_overrides(_PROFILES[detect_vendor(*key)])
-    _cache[key] = profile
+    if key != ("cuda", None):
+        _cache[key] = profile
+    elif torch.cuda.is_initialized():
+        _cache[("cuda", torch.cuda.current_device())] = profile
     return profile
 
 

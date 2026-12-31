@@ -93,7 +93,8 @@ class TestMaskedSpectrum:
         scalar = torch.tensor(1.25 + 2.1j)
         mask = torch.tensor(0.75, dtype=dtype)
         for factor in (mask, mask.expand(3)):
-            torch.testing.assert_close(masked_spectrum(factor, scalar), factor * scalar)
+            ref = (factor.float() if dtype == torch.bfloat16 else factor) * scalar
+            torch.testing.assert_close(masked_spectrum(factor, scalar), ref)
 
     @pytest.mark.parametrize("to_cpu", [False, True])
     def test_lower_rank_mask_scales_frequency_bins(self, to_cpu):

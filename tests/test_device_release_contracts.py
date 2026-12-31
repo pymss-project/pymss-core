@@ -318,6 +318,68 @@ def test_complex_mul_out_respects_native_storage_overlap_rules(monkeypatch):
     assert torch.equal(z[1::2], expected_odd)
 
 
+def test_complex_mul_out_clones_overlapping_real_factor_and_avoids_complex_kernel(monkeypatch):
+    class Device(str):
+        type = "supa"
+
+    class Operand(torch.Tensor):
+        @property
+        def device(self):
+            return Device("cpu")
+
+    native = torch.mul
+
+    def real_only(input, other, **kwargs):
+        if isinstance(input, torch.Tensor) and input.is_complex():
+            pytest.fail("unexpected call to the missing complex kernel")
+        return native(input, other, **kwargs)
+
+    monkeypatch.setattr(torch, "mul", real_only)
+    shims.install_complex_mul_shim()
+    z = torch.tensor([[1 + 2j, 3 + 4j], [5 + 6j, 7 + 8j]], dtype=torch.complex64)
+    exp_r = z * z.real
+    zs = z.clone().as_subclass(Operand)
+    torch.mul(zs, zs.real, out=zs)
+    assert torch.equal(zs, exp_r)
+    zs2 = z.clone().as_subclass(Operand)
+    torch.mul(zs2.real, zs2, out=zs2)
+    assert torch.equal(zs2, exp_r)
+    a = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64).as_subclass(Operand)
+    b = torch.tensor([5 + 6j, 7 + 8j], dtype=torch.complex64).as_subclass(Operand)
+    exp_ab = a * b.real
+    torch.mul(a, b.real, out=b)
+    assert torch.equal(b, exp_ab)
+    # Complex factor and conjugated input overlapping out must stay on real planes.
+    vc = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64)
+    vs = vc.clone().as_subclass(Operand)
+    torch.mul(vs, 1 + 2j, out=vs.view(2))
+    assert torch.equal(vs, vc * (1 + 2j))
+    vs2 = vc.clone().as_subclass(Operand)
+    torch.mul(vs2.conj(), vs2, out=vs2.view(2))
+    assert torch.equal(vs2, vc.conj() * vc)
+    vs3 = vc.clone().as_subclass(Operand)
+    torch.mul(vs3.conj(), torch.tensor([2., 3.]), out=vs3.view(2))
+    assert torch.equal(vs3, vc.conj() * torch.tensor([2., 3.]))
+
+
+def test_complex_mul_out_works_without_torch_overlaps(monkeypatch):
+    class Device(str):
+        type = "xla"
+
+    class Operand(torch.Tensor):
+        @property
+        def device(self):
+            return Device("cpu")
+
+    monkeypatch.delattr(torch._C, "_overlaps", raising=False)
+    shims.install_complex_mul_shim()
+    z = torch.tensor([1 + 2j, 3 + 4j], dtype=torch.complex64)
+    expected = z * z.real
+    zs = z.clone().as_subclass(Operand)
+    assert torch.mul(zs, zs.real, out=zs.view(2)) is not None
+    assert torch.equal(zs, expected)
+
+
 @pytest.mark.parametrize("return_complex", [False, True])
 @pytest.mark.parametrize("window_arg", ["float", "half", "bfloat16", "positional"])
 def test_fft_dtype_istft_preserves_promoted_result(monkeypatch, return_complex, window_arg):

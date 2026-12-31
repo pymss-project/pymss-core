@@ -147,19 +147,30 @@ def install_complex_mul_shim() -> bool:
             except RuntimeError:
                 return original_rmul(self.cpu(), torch.as_tensor(other)).to(self.device)
 
+    _overlaps = getattr(torch._C, "_overlaps", None)
+
     def mul_shared(input, other, out):
         # Shared storage includes disjoint slices. Use the real kernel's
         # overlap check when multiplying complex values by a real factor.
         z, factor = input, other
         if not isinstance(z, torch.Tensor) or not z.is_complex():
             z, factor = factor, z
-        if isinstance(factor, complex) or (isinstance(factor, torch.Tensor) and factor.is_complex()):
-            return torch_mul(input, other, out=out)
-        if not z.ndim or z.is_conj() or not out.is_complex() or out.is_conj():
-            return torch_mul(input, other, out=out)
+        # Complex factors, 0-D complex operands, and conjugated views cannot
+        # alias a real-plane mul safely; compute through real planes and copy
+        # back so backends without complex kernels (e.g. SUPA) still work and
+        # do not drop lazy conjugate bits.
+        if (isinstance(factor, complex)
+                or (isinstance(factor, torch.Tensor) and factor.is_complex())
+                or not z.ndim or z.is_conj() or not out.is_complex() or out.is_conj()):
+            result = complex_planes_product(input, other)
+            return _write_out(result, out, result.device, allow_cast=True)
         # Resizing a real view would not resize the caller's complex output.
         if out.shape != torch.broadcast_shapes(z.shape, getattr(factor, "shape", ())):
             raise RuntimeError("Incompatible output shape for complex multiplication")
+        # A real factor aliasing out.real/out.imag can be overwritten while
+        # writing the two-element plane axis (reproduced on CPU PyTorch).
+        if isinstance(factor, torch.Tensor) and _overlaps is not None and _overlaps(factor, out):
+            factor = factor.clone()
         if isinstance(factor, torch.Tensor) and factor.ndim:
             factor = factor.unsqueeze(-1)
         torch_mul(torch.view_as_real(z), factor, out=torch.view_as_real(out))
@@ -169,8 +180,8 @@ def install_complex_mul_shim() -> bool:
         if (not args and (not kwargs or kwargs.keys() == {"out"})
                 and (_on_device(input) or _on_device(other)) and _needs_plane_product(input, other)):
             out = kwargs.get("out")
-            if out is not None and any(
-                isinstance(x, torch.Tensor) and x is not out and torch._C._overlaps(x, out)
+            if out is not None and _overlaps is not None and any(
+                isinstance(x, torch.Tensor) and x is not out and _overlaps(x, out)
                 for x in (input, other)
             ):
                 return mul_shared(input, other, out)
