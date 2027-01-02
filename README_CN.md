@@ -60,6 +60,17 @@ with torch.inference_mode():
 此回退仅支持推理；启用梯度的 NPU 调用会明确报错。CPU/CUDA 的循环层执行及自动微分
 保持原生行为。`pymss` 选择 NPU 时会自动启用此回退。
 
+## CPU BF16（自动硬件检测）
+
+Core 检测到 x86 处理器具有原生 AVX-512 BF16 或 AMX BF16 计算能力时，
+自动启用 CPU BF16 AMP 档案，无需维护 CPU 型号白名单；不支持或能力未知时
+保持 FP32。启动前设置 `PYMSS_AMP=0` 可关闭 AMP；`PYMSS_AMP=1` 不能
+绕过 CPU 能力检测。其他 CPU 架构暂保持 FP32，待验证后再启用。
+
+能够创建 BF16 张量不代表 CPU 具备原生 BF16 计算指令。该设置仅选择 Core 设备档案，
+调用方仍会遵循模型精度设置（例如 pymss 的 `use_amp=False`）。
+BF16 可能改变输出数值；需要 FP32 保真度对照时，请关闭 AMP。
+
 ## 公共 API
 
 ```python
