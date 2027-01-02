@@ -36,6 +36,10 @@ pip install "pymss-core[mlx]"
 如需切换当前 GPU，可显式调用 `torch.cuda.set_device(index)`。
 SUPA、MUSA 等私有后端使用 `PYMSS_DEVICE_INDEX` 指定初始设备，默认值为 `0`。
 
+从 Core 0.1.21（[#23](https://github.com/pymss-project/pymss-core/pull/23)、[#29](https://github.com/pymss-project/pymss-core/pull/29)）起，`device_profile("cuda")` 探测当前 CUDA 设备，`device_profile("cuda:1")` 探测显式指定的设备索引，不切换当前设备；CUDA 能力档案按索引分别缓存。显式设置 `PYMSS_DEVICE_BACKEND` 时，厂商识别优先使用该值。
+
+海光 `K500SM_AI`、`BW` 等设备名可识别为海光 DCU。准备天数智芯、沐曦、海光设备别名时会安装低精度 FFT 兼容补丁，按需将低精度 FFT 输入和窗函数提升至 FP32。SUPA 专用补丁仅在 SUPA 路径安装。这些 Core 修复本身不能替代上层 PyMSS 对 `auto`/`cuda` 的别名准备修复，见 [pymss#57](https://github.com/pymss-project/pymss/pull/57)。请使用当前 pymss 版本指定的 Core 版本。
+
 ## 昇腾 NPU
 
 请按 [Ascend 兼容性矩阵](https://github.com/Ascend/pytorch/blob/master/COMPATIBILITY.en.md)
