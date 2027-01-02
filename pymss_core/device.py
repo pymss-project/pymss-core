@@ -25,6 +25,7 @@ being brought up::
     PYMSS_FFT_FALLBACK=1         # force the complex-safe STFT/ISTFT path
     PYMSS_RNN_FALLBACK=1         # force the CPU fallback for LSTM/GRU/RNN
     PYMSS_AMP=0                  # disable autocast
+    PYMSS_AMP=1                  # on CPU, opt in to native BF16 only
     PYMSS_MATMUL_PRECISION=highest  # override the fp32 matmul precision (TPU)
 
 Capability defaults are deliberately conservative only where a vendor is known
@@ -34,6 +35,7 @@ the native path and can be switched to the fallback path per-run.
 from __future__ import annotations
 
 import os
+import platform
 import re
 from dataclasses import dataclass, replace
 
@@ -350,7 +352,7 @@ _PROFILES: dict[str, DeviceProfile] = {
         group_norm_contiguous=True, matmul_precision="high",
         fold_exact=True, fft_result_check=False,
     ),
-    CPU: DeviceProfile(CPU, "cpu", amp=False, channels_last=False, multi_device=False),
+    CPU: DeviceProfile(CPU, "cpu", amp=False, amp_dtype=torch.bfloat16, channels_last=False, multi_device=False),
 }
 
 #: Substrings looked for in ``torch.cuda.get_device_name()`` (lowercased).  A
@@ -466,6 +468,52 @@ def detect_vendor(device_type: str, index: int | None = None) -> str:
     return NVIDIA
 
 
+def _cpu_probe(name: str) -> bool | None:
+    """Best-effort torch CPU feature probe (not present in all supported torch versions)."""
+    probe = getattr(getattr(torch, "cpu", None), name, None)
+    if callable(probe):
+        try:
+            return bool(probe())
+        except Exception:
+            pass
+    return None
+
+
+def _cpu_linux_flags() -> set[str] | None:
+    """Intersect reported x86 flags; unavailable or ambiguous flags are not evidence."""
+    if platform.system() != "Linux":
+        return None
+    try:
+        with open("/proc/cpuinfo", encoding="ascii", errors="ignore") as f:
+            rows = [
+                set(line.partition(":")[2].lower().split())
+                for line in f
+                if line.partition(":")[0].strip() == "flags"
+            ]
+    except OSError:
+        return None
+    return set.intersection(*rows) if rows else None
+
+
+def _cpu_native_bf16_supported() -> bool:
+    """Conservatively detect x86 BF16 arithmetic, not mere dtype availability."""
+    if platform.machine().lower() not in {"x86_64", "amd64", "i386", "i686", "x86"}:
+        return False
+    avx = _cpu_probe("_is_avx512_bf16_supported")
+    flags = _cpu_linux_flags()
+    # If the runtime probe explicitly rejects AVX512 BF16, do not override
+    # it with a hardware flag. On older torch, use the OS flags instead.
+    if avx is True and (flags is None or "avx512_bf16" in flags):
+        return True
+    if avx is None and flags is not None and "avx512_bf16" in flags:
+        return True
+    # AMX tile support alone says nothing about native BF16. Require both
+    # Linux flags and do not override a negative runtime tile probe.
+    if flags is not None and {"amx_tile", "amx_bf16"} <= flags:
+        return _cpu_probe("_is_amx_tile_supported") is not False
+    return False
+
+
 def _with_overrides(profile: DeviceProfile) -> DeviceProfile:
     """Apply ``PYMSS_FFT_FALLBACK`` / ``PYMSS_RNN_FALLBACK`` / ``PYMSS_AMP`` / ``PYMSS_ROPE_BACKEND``."""
     updates: dict[str, bool] = {}
@@ -477,7 +525,9 @@ def _with_overrides(profile: DeviceProfile) -> DeviceProfile:
         updates["rnn"] = not rnn_fallback
     amp = _env_flag("PYMSS_AMP")
     if amp is not None:
-        updates["amp"] = amp
+        # CPU BF16 is opt-in even when hardware supports it. Unsupported
+        # hardware keeps the existing FP32 path; never opt CPU into FP16.
+        updates["amp"] = amp and _cpu_native_bf16_supported() if profile.vendor == CPU else amp
     rope = os.environ.get("PYMSS_ROPE_BACKEND", "").strip().lower()
     if rope in ("manual", "vendor"):
         updates["rope_shim"] = rope == "vendor"

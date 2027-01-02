@@ -60,6 +60,14 @@ with torch.inference_mode():
 此回退仅支持推理；启用梯度的 NPU 调用会明确报错。CPU/CUDA 的循环层执行及自动微分
 保持原生行为。`pymss` 选择 NPU 时会自动启用此回退。
 
+## CPU BF16（可选）
+
+CPU 推理默认使用 FP32。启动前设置 `PYMSS_AMP=1` 可在支持的 x86 CPU
+上请求 BF16 autocast。Core 检测原生 AVX-512 BF16 或 AMX BF16 能力；
+不支持或能力未知时仍使用 FP32。`PYMSS_AMP=0` 始终关闭 AMP。
+能够创建 BF16 张量不代表 CPU 具备原生 BF16 计算指令；其他 CPU 架构暂保持 FP32。
+该设置仅选择 Core 设备档案，调用方仍需使用 autocast，并注意模型的精度与质量要求。
+
 ## 公共 API
 
 ```python

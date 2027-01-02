@@ -164,6 +164,64 @@ def test_amp_flag_can_be_disabled(monkeypatch):
     assert not amp_supported("cuda")
 
 
+@pytest.mark.parametrize("opt_in, native, expected", [
+    (None, True, False), ("0", True, False), ("1", False, False), ("1", True, True),
+])
+def test_cpu_amp_requires_explicit_opt_in_and_native_bf16(monkeypatch, opt_in, native, expected):
+    import pymss_core.device as dev
+    monkeypatch.setattr(dev, "_cpu_native_bf16_supported", lambda: native)
+    if opt_in is not None:
+        monkeypatch.setenv("PYMSS_AMP", opt_in)
+    profile = dev.device_profile("cpu")
+    assert profile.amp is expected
+    assert profile.amp_dtype is torch.bfloat16
+    assert dev.autocast_dtype("cpu") is (torch.bfloat16 if expected else torch.float32)
+
+
+@pytest.mark.parametrize("machine, avx, tile, flags, expected", [
+    ("x86_64", True, None, {"avx512_bf16"}, True),
+    ("AMD64", True, None, None, True),  # Windows / unavailable /proc
+    ("x86_64", None, None, {"avx512_bf16"}, True),  # torch 2.4
+    ("x86_64", False, None, {"avx512_bf16"}, False),  # explicit negative probe
+    ("x86_64", True, None, {"avx512f"}, False),
+    ("x86_64", None, None, {"avx512f", "avx512bw"}, False),
+    ("x86_64", None, True, {"amx_tile"}, False),
+    ("x86_64", None, True, {"amx_tile", "amx_bf16"}, True),
+    ("x86_64", None, False, {"amx_tile", "amx_bf16"}, False),
+    ("x86_64", None, None, None, False),
+    ("aarch64", True, True, {"bf16"}, False),  # not yet validated
+])
+def test_cpu_native_bf16_probe(monkeypatch, machine, avx, tile, flags, expected):
+    import pymss_core.device as dev
+    monkeypatch.setattr(dev.platform, "machine", lambda: machine)
+    monkeypatch.setattr(dev, "_cpu_linux_flags", lambda: flags)
+    monkeypatch.setattr(dev, "_cpu_probe", lambda name: avx if "avx512" in name else tile)
+    assert dev._cpu_native_bf16_supported() is expected
+
+
+def test_cpu_probe_handles_old_torch_and_probe_errors(monkeypatch):
+    import pymss_core.device as dev
+    monkeypatch.delattr(torch.cpu, "_is_avx512_bf16_supported", raising=False)
+    assert dev._cpu_probe("_is_avx512_bf16_supported") is None
+    def unavailable():
+        raise RuntimeError("probe unavailable")
+    monkeypatch.setattr(torch.cpu, "_is_avx512_bf16_supported", unavailable, raising=False)
+    assert dev._cpu_probe("_is_avx512_bf16_supported") is None
+
+
+def test_cpu_linux_flags_intersects_reported_cores(monkeypatch, tmp_path):
+    import builtins
+    import pymss_core.device as dev
+    cpuinfo = tmp_path / "cpuinfo"
+    cpuinfo.write_text("flags : avx512f avx512_bf16 amx_tile\nflags : avx512f amx_tile\n")
+    real_open = builtins.open
+    monkeypatch.setattr(dev.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(builtins, "open", lambda path, *a, **kw: real_open(cpuinfo if path == "/proc/cpuinfo" else path, *a, **kw))
+    assert dev._cpu_linux_flags() == {"avx512f", "amx_tile"}
+    cpuinfo.unlink()
+    assert dev._cpu_linux_flags() is None
+
+
 def test_cpu_and_mps_are_not_accelerators():
     assert not device_profile("cpu").is_accelerator
     assert not device_profile("mps").is_accelerator
