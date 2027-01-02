@@ -165,9 +165,10 @@ def test_amp_flag_can_be_disabled(monkeypatch):
 
 
 @pytest.mark.parametrize("opt_in, native, expected", [
-    (None, True, False), ("0", True, False), ("1", False, False), ("1", True, True),
+    (None, True, True), (None, False, False), ("0", True, False),
+    ("0", False, False), ("1", False, False), ("1", True, True),
 ])
-def test_cpu_amp_requires_explicit_opt_in_and_native_bf16(monkeypatch, opt_in, native, expected):
+def test_cpu_amp_auto_detects_native_bf16_and_respects_disable(monkeypatch, opt_in, native, expected):
     import pymss_core.device as dev
     monkeypatch.setattr(dev, "_cpu_native_bf16_supported", lambda: native)
     if opt_in is not None:
@@ -405,12 +406,15 @@ def test_rnn_blocked_selects_single_cells(monkeypatch):
     device_mod.clear_device_cache()
 
 
-def test_autocast_dtype_follows_the_profile():
+def test_autocast_dtype_follows_the_profile(monkeypatch):
     """BIREN br10x has no float16 matmul, so autocast must ask for bfloat16."""
     assert autocast_dtype("cuda") is torch.float16
     # bf16 is the reduced precision BIREN actually supports (no fp16 matmul).
     assert autocast_dtype("supa") is torch.bfloat16
-    # amp=False devices fall back to plain float32.
+    # Explicitly simulate the unsupported-host path regardless of CI hardware.
+    import pymss_core.device as dev
+    monkeypatch.setattr(dev, "_cpu_native_bf16_supported", lambda: False)
+    clear_device_cache()
     assert autocast_dtype("cpu") is torch.float32
 
 

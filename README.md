@@ -63,16 +63,19 @@ inference only; NPU training with this fallback raises an error. CPU/CUDA recurr
 execution and autograd remain native. `pymss` enables the fallback automatically
 when selecting NPU.
 
-## CPU BF16 (opt-in)
+## CPU BF16 (automatic hardware detection)
 
-CPU inference defaults to FP32. Set `PYMSS_AMP=1` before startup to request
-BF16 autocast on a supported x86 CPU. Core checks for native AVX-512 BF16
-or AMX BF16 capability; unknown or unsupported hardware stays in FP32.
-`PYMSS_AMP=0` disables AMP. A BF16 tensor can exist even on a CPU without
-native BF16 arithmetic, so dtype availability alone is not a sufficient check.
-Other CPU architectures remain FP32 until validated. This setting selects
-the Core device profile; the caller must use autocast and keep model-specific
-precision and accuracy requirements in mind.
+Core enables the CPU BF16 AMP profile automatically when it detects native
+x86 AVX-512 BF16 or AMX BF16 capability; unsupported or unknown hardware
+keeps the FP32 profile. No model-name whitelist is required. Set
+`PYMSS_AMP=0` before startup to disable AMP. `PYMSS_AMP=1` cannot override the
+CPU capability check. Other CPU architectures remain FP32 until validated.
+
+A BF16 tensor can exist even without native BF16 arithmetic; successful
+tensor creation alone is not evidence of hardware acceleration. This setting
+selects the Core device profile; the caller still respects model-specific AMP
+settings (for example `use_amp=False` in pymss). BF16 can change numerical
+results; disable AMP for FP32 fidelity comparisons.
 
 ## Public API
 

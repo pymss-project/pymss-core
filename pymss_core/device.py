@@ -25,7 +25,7 @@ being brought up::
     PYMSS_FFT_FALLBACK=1         # force the complex-safe STFT/ISTFT path
     PYMSS_RNN_FALLBACK=1         # force the CPU fallback for LSTM/GRU/RNN
     PYMSS_AMP=0                  # disable autocast
-    PYMSS_AMP=1                  # on CPU, opt in to native BF16 only
+    PYMSS_AMP=1                  # request AMP; CPU still requires native BF16
     PYMSS_MATMUL_PRECISION=highest  # override the fp32 matmul precision (TPU)
 
 Capability defaults are deliberately conservative only where a vendor is known
@@ -524,10 +524,12 @@ def _with_overrides(profile: DeviceProfile) -> DeviceProfile:
     if rnn_fallback is not None:
         updates["rnn"] = not rnn_fallback
     amp = _env_flag("PYMSS_AMP")
-    if amp is not None:
-        # CPU BF16 is opt-in even when hardware supports it. Unsupported
-        # hardware keeps the existing FP32 path; never opt CPU into FP16.
-        updates["amp"] = amp and _cpu_native_bf16_supported() if profile.vendor == CPU else amp
+    if profile.vendor == CPU:
+        # Auto-enable BF16 only when native arithmetic is positively detected.
+        # Explicit disable wins; explicit enable cannot force unsupported CPU AMP.
+        updates["amp"] = amp is not False and _cpu_native_bf16_supported()
+    elif amp is not None:
+        updates["amp"] = amp
     rope = os.environ.get("PYMSS_ROPE_BACKEND", "").strip().lower()
     if rope in ("manual", "vendor"):
         updates["rope_shim"] = rope == "vendor"
