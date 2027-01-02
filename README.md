@@ -37,6 +37,10 @@ vendor runtimes. Use `torch.cuda.set_device(index)` to change the current GPU
 explicitly. Private backends such as SUPA and MUSA use `PYMSS_DEVICE_INDEX`
 for initial selection, defaulting to `0`.
 
+Since Core 0.1.21 ([#23](https://github.com/pymss-project/pymss-core/pull/23), [#29](https://github.com/pymss-project/pymss-core/pull/29)), `device_profile("cuda")` probes the current CUDA device, while `device_profile("cuda:1")` probes the specified index without switching the current device. CUDA capability profiles are cached separately by index. If `PYMSS_DEVICE_BACKEND` is explicitly set, it overrides accelerator vendor detection.
+
+Hygon device names such as `K500SM_AI` and `BW` are recognized as Hygon DCU. For Iluvatar, MetaX and Hygon, preparing the vendor alias installs the low-precision FFT compatibility shim, which promotes low-precision FFT inputs and windows to FP32 as needed. SUPA-specific shims are installed only for the SUPA path. These Core changes do not by themselves fix the upper-level PyMSS `auto`/`cuda` alias preparation; see [pymss#57](https://github.com/pymss-project/pymss/pull/57). Use the Core version pinned by your pymss release.
+
 ## Ascend NPU
 
 Install matching PyTorch, `torch_npu`, CANN, firmware, and driver versions from the
